@@ -186,14 +186,21 @@ final class WebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
             if let body = message.body as? [String: Any],
                let level = body["level"] as? String,
                let msg = body["message"] as? String {
+                if Bridge.instance?.shouldSuppressTransientJavaScriptError(msg) == true {
+                    print("JS [suppressed] \(msg)")
+                    return
+                }
                 if level == "error" || level == "warn" {
                     print("JS [\(level)] \(msg)")
                 }
             }
         case "error":
-            // You should actually handle the error :)
             let error = (message.body as? [String: Any])?["message"] as? String ?? "unknown"
-            assertionFailure("JavaScript error: \(error)")
+            if Bridge.instance?.shouldSuppressTransientJavaScriptError(error) == true {
+                print("JS [suppressed] \(error)")
+                return
+            }
+            print("JavaScript error: \(error)")
         case "forceReconnect":
             print("[WebView] forceReconnect called from JS")
             // Bridge経由で接続を強制リセットしてWebViewを再読み込み

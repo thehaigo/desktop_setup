@@ -27,11 +27,23 @@ enum BridgeError: LocalizedError {
 class Bridge {
     var webview: WebViewController?
     var listener: NWListener?
+    var recreateWebView: (() -> Void)?
     let home: URL
     var lastURL: URL?
     static public var instance: Bridge?
     var erlangStarted = false
     private var isReinitializing = false
+    private var appWasSuspended = false
+    private var pendingReconnectOnBridgeAccept = false
+    private var reconnectVerificationToken = UUID()
+    private var isReconnectAttemptInProgress = false
+    private var isForceReconnectInProgress = false
+    private var backgroundEnteredAt: Date?
+    private var shouldRecreateWebViewOnBridgeAccept = false
+    private var deferURLLoadsUntilWebViewRecreated = false
+    private let longSleepThreshold: TimeInterval = 20
+    private let listenerRestartDelay: TimeInterval = 0.1
+    private let bridgeAcceptReconnectDelay: TimeInterval = 0.05
 
     func setWebView(view: WebViewController) {
         self.webview = view
@@ -39,8 +51,28 @@ class Bridge {
     }
 
     func setURL(url: String) {
-        lastURL = URL(string: url)
+        lastURL = normalizedURL(URL(string: url))
+        guard !deferURLLoadsUntilWebViewRecreated else {
+            print("Bridge: deferring load of \(lastURL?.absoluteString ?? url) until WebView recreation completes")
+            return
+        }
         loadURL()
+    }
+
+    private func currentWebViewURL() -> URL? {
+        normalizedURL(webview?.webview.webview.url) ?? lastURL
+    }
+
+    private func normalizedURL(_ url: URL?) -> URL? {
+        guard let url = url else { return nil }
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+
+        let filteredItems = components.queryItems?.filter { $0.name != "k" } ?? []
+        components.queryItems = filteredItems.isEmpty ? nil : filteredItems
+
+        return components.url ?? url
     }
 
     func loadURL() {
@@ -113,13 +145,39 @@ class Bridge {
     /// This prevents the LiveView JS from attempting reconnections
     /// while iOS has suspended the app's network connections.
     func suspendWebSocket() {
+        appWasSuspended = true
+        disconnectWebSocketInWebView()
+    }
+
+    private func disconnectWebSocketInWebView() {
         webview?.evaluateJavaScript("""
-            if (window.__bridgeSuspended) return;
-            window.__bridgeSuspended = true;
-            if (window.liveSocket) {
-                window.liveSocket.disconnect();
+            if (!window.__bridgeSuspended) {
+                window.__bridgeSuspended = true;
+                if (window.liveSocket) {
+                    window.liveSocket.disconnect();
+                }
             }
         """)
+    }
+
+    /// Tear down native bridge sockets before the app is backgrounded.
+    /// We only suspend the WebSocket here. Closing the native bridge listener
+    /// while the app is backgrounded causes the Elixir bridge to spin in
+    /// reconnect loops (`:econnrefused`) until foreground.
+    ///
+    /// The actual bridge reset is deferred to `reinit()` on foreground.
+    func suspendForBackground() {
+        appWasSuspended = true
+        isReinitializing = false
+        pendingReconnectOnBridgeAccept = false
+        reconnectVerificationToken = UUID()
+        backgroundEnteredAt = Date()
+
+        if let currentURL = currentWebViewURL() {
+            lastURL = currentURL
+        }
+
+        suspendWebSocket()
     }
 
     /// Re-initialize the Bridge TCP listener after returning to foreground.
@@ -133,35 +191,93 @@ class Bridge {
         }
         guard !isReinitializing else { return }
 
-        let needsRestart = connectionsQueue.sync {
-            connectionsByID.isEmpty || connectionsByID.values.allSatisfy { conn in
-                switch conn.connection.state {
-                case .cancelled, .failed:
-                    return true
-                default:
-                    return false
-                }
-            }
+        print("Bridge: reinit start lastURL=\(String(describing: lastURL)) currentURL=\(String(describing: webview?.webview.webview.url))")
+
+        if !appWasSuspended {
+            attemptReconnectWithFallback(reason: "active-no-suspend")
+            return
         }
 
-        if needsRestart {
-            isReinitializing = true
-            stopListener()
+        let backgroundDuration =
+            backgroundEnteredAt.map { Date().timeIntervalSince($0) } ?? 0
+        shouldRecreateWebViewOnBridgeAccept = backgroundDuration >= longSleepThreshold
+        deferURLLoadsUntilWebViewRecreated = shouldRecreateWebViewOnBridgeAccept
+        backgroundEnteredAt = nil
 
-            // Wait for the old listener's port to be fully released,
-            // then create a new one on the same port.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                self?.setupListener()
+        if shouldRecreateWebViewOnBridgeAccept {
+            print("Bridge: long background detected (\(backgroundDuration)s) — escalating to WebView recreation after bridge accept")
+        }
 
-                // Wait for the Elixir-side ranch listener to finish suspend/resume,
-                // then reconnect LiveView WebSocket.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.reconnectWebSocket()
-                    self?.isReinitializing = false
+        isReinitializing = true
+        pendingReconnectOnBridgeAccept = true
+        stopBridgeConnections()
+        stopListener()
+
+        // Wait for the old listener's port to be fully released,
+        // then create a new one on the same port.
+        DispatchQueue.main.asyncAfter(deadline: .now() + listenerRestartDelay) { [weak self] in
+            self?.setupListener()
+        }
+
+        // If the BEAM-side bridge never reconnects, fall back to a full reload.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self = self, self.isReinitializing else { return }
+            print("Bridge: reinit timed out, forcing reconnect")
+            self.pendingReconnectOnBridgeAccept = false
+            self.isReinitializing = false
+            self.forceReconnect()
+        }
+    }
+
+    private func attemptReconnectWithFallback(reason: String) {
+        isReconnectAttemptInProgress = true
+        reconnectWebSocket()
+        scheduleReconnectVerification(after: 2.5, reason: reason) { [weak self] in
+            self?.forceReconnect()
+        }
+    }
+
+    private func scheduleReconnectVerification(
+        after delay: TimeInterval,
+        reason: String,
+        onFailure: @escaping () -> Void
+    ) {
+        let token = UUID()
+        reconnectVerificationToken = token
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self else { return }
+            guard self.reconnectVerificationToken == token else { return }
+            guard !self.appWasSuspended else { return }
+
+            self.webview?.evaluateJavaScript("""
+                !!(
+                    window.liveSocket &&
+                    typeof window.liveSocket.isConnected === 'function' &&
+                    window.liveSocket.isConnected()
+                )
+            """) { result, error in
+                guard self.reconnectVerificationToken == token else { return }
+                guard !self.appWasSuspended else { return }
+
+                if let connected = result as? Bool, connected, error == nil {
+                    self.isReconnectAttemptInProgress = false
+                    self.isForceReconnectInProgress = false
+                    print("Bridge: reconnect verification succeeded (\(reason))")
+                    return
                 }
+
+                if let error = error {
+                    print("Bridge: reconnect verification JS failed (\(reason)): \(error.localizedDescription)")
+                } else {
+                    print("Bridge: reconnect verification failed (\(reason)), forcing reconnect")
+                }
+
+                self.reconnectVerificationToken = UUID()
+                self.isReconnectAttemptInProgress = false
+                self.isForceReconnectInProgress = false
+                onFailure()
             }
-        } else {
-            reconnectWebSocket()
         }
     }
 
@@ -169,19 +285,79 @@ class Bridge {
     /// Polls the Phoenix HTTP server until it's ready, then triggers
     /// the LiveSocket connect to avoid "reconnect" / "something went wrong" flashes.
     private func reconnectWebSocket() {
-        guard let url = self.lastURL else { return }
+        guard let url = currentWebViewURL() else { return }
+        appWasSuspended = false
+        print("Bridge: reconnecting via \(url)")
         webview?.evaluateJavaScript("""
             window.__bridgeSuspended = false;
             (function reconnectLiveView() {
-                fetch('\(url.absoluteString)', {method: 'HEAD', cache: 'no-store'})
-                    .then(function() {
-                        if (window.liveSocket) {
-                            window.liveSocket.connect();
+                var attempt = 0;
+                var maxAttempts = 20;
+                var requestTimeoutMs = 800;
+                var retryDelayMs = 100;
+
+                function scheduleRetry() {
+                    attempt += 1;
+                    if (attempt >= maxAttempts) {
+                        if (window.webkit && window.webkit.messageHandlers.forceReconnect) {
+                            window.webkit.messageHandlers.forceReconnect.postMessage("reconnect-timeout");
                         }
+                        return;
+                    }
+
+                    setTimeout(checkServer, retryDelayMs);
+                }
+
+                function isLiveSocketConnected() {
+                    return !!(
+                        window.liveSocket &&
+                        typeof window.liveSocket.isConnected === 'function' &&
+                        window.liveSocket.isConnected()
+                    );
+                }
+
+                function connectLiveSocket() {
+                    if (!window.liveSocket) {
+                        scheduleRetry();
+                        return;
+                    }
+
+                    window.liveSocket.disconnect();
+                    window.liveSocket.connect();
+
+                    setTimeout(function() {
+                        if (!isLiveSocketConnected()) {
+                            scheduleRetry();
+                        }
+                    }, 250);
+                }
+
+                function checkServer() {
+                    if (isLiveSocketConnected()) {
+                        return;
+                    }
+
+                    var controller = new AbortController();
+                    var timer = setTimeout(function() {
+                        controller.abort();
+                    }, requestTimeoutMs);
+
+                    fetch('\(url.absoluteString)', {
+                        method: 'HEAD',
+                        cache: 'no-store',
+                        signal: controller.signal
                     })
-                    .catch(function() {
-                        setTimeout(reconnectLiveView, 200);
-                    });
+                        .then(function() {
+                            clearTimeout(timer);
+                            connectLiveSocket();
+                        })
+                        .catch(function() {
+                            clearTimeout(timer);
+                            scheduleRetry();
+                        });
+                }
+
+                checkServer();
             })();
         """)
     }
@@ -190,7 +366,22 @@ class Bridge {
     /// Called from JavaScript via the `forceReconnect` message handler
     /// when the WebView detects an unrecoverable connection issue.
     func forceReconnect() {
+        guard !isForceReconnectInProgress else {
+            print("Bridge: forceReconnect skipped — already in progress")
+            return
+        }
         print("Bridge: forceReconnect — tearing down all connections")
+        reconnectVerificationToken = UUID()
+        isReconnectAttemptInProgress = false
+        isReinitializing = false
+        isForceReconnectInProgress = true
+        pendingReconnectOnBridgeAccept = false
+        shouldRecreateWebViewOnBridgeAccept = false
+        deferURLLoadsUntilWebViewRecreated = false
+
+        if let currentURL = currentWebViewURL() {
+            lastURL = currentURL
+        }
         connectionsQueue.sync {
             for connection in self.connectionsByID.values {
                 connection.didStopCallback = nil
@@ -202,13 +393,36 @@ class Bridge {
         stopListener()
 
         // Wait for the old listener's port to be fully released
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + listenerRestartDelay) { [weak self] in
             self?.setupListener()
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.loadURL()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self = self else { return }
+                self.loadURL()
+                self.scheduleReconnectVerification(after: 3.0, reason: "force-reconnect") { [weak self] in
+                    guard let self = self else { return }
+                    self.isForceReconnectInProgress = false
+                    print("Bridge: forceReconnect fallback — recreating WebView")
+                    self.reconnectVerificationToken = UUID()
+                    self.recreateWebView?()
+                }
             }
         }
+    }
+
+    func shouldSuppressTransientJavaScriptError(_ message: String) -> Bool {
+        let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isKnownTransientScriptError =
+            normalized == "Script error. (:0:0)" ||
+            normalized == "Script error."
+
+        guard isKnownTransientScriptError else { return false }
+
+        return appWasSuspended ||
+            isReinitializing ||
+            pendingReconnectOnBridgeAccept ||
+            isReconnectAttemptInProgress ||
+            isForceReconnectInProgress
     }
 
     /// Open a URL in the system default browser (Safari).
@@ -307,6 +521,29 @@ class Bridge {
         var message = withUnsafeBytes(of: size) { Data($0) }
         message.append(payload)
         connection.send(data: message)
+
+        if pendingReconnectOnBridgeAccept {
+            pendingReconnectOnBridgeAccept = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + bridgeAcceptReconnectDelay) { [weak self] in
+                guard let self = self else { return }
+                self.isReinitializing = false
+                if self.shouldRecreateWebViewOnBridgeAccept {
+                    self.shouldRecreateWebViewOnBridgeAccept = false
+                    self.isReconnectAttemptInProgress = true
+                    self.isForceReconnectInProgress = false
+                    self.deferURLLoadsUntilWebViewRecreated = false
+                    self.disconnectWebSocketInWebView()
+                    print("Bridge: long-sleep recovery — recreating WebView after bridge accept")
+                    self.reconnectVerificationToken = UUID()
+                    self.recreateWebView?()
+                    self.scheduleReconnectVerification(after: 3.0, reason: "bridge-accept-long-sleep") { [weak self] in
+                        self?.forceReconnect()
+                    }
+                } else {
+                    self.attemptReconnectWithFallback(reason: "bridge-accept")
+                }
+            }
+        }
     }
 
     private func connectionDidStop(_ connection: ServerConnection) {
@@ -324,8 +561,7 @@ class Bridge {
         }
     }
 
-    private func stop() {
-        stopListener()
+    private func stopBridgeConnections() {
         connectionsQueue.sync {
             for connection in self.connectionsByID.values {
                 connection.didStopCallback = nil
@@ -333,6 +569,11 @@ class Bridge {
             }
             self.connectionsByID.removeAll()
         }
+    }
+
+    private func stop() {
+        stopListener()
+        stopBridgeConnections()
     }
 }
 
@@ -344,6 +585,8 @@ class ServerConnection {
     let connection: NWConnection
     let id: Int
     var bridge: Bridge
+    private var hasStopped = false
+    private let stopLock = NSLock()
 
     init(nwConnection: NWConnection, bridge: Bridge) {
         self.bridge = bridge
@@ -467,8 +710,7 @@ class ServerConnection {
     }
 
     func stop() {
-        connection.stateUpdateHandler = nil
-        connection.cancel()
+        stop(error: nil)
     }
 
     private func connectionDidFail(error: Error) {
@@ -481,11 +723,20 @@ class ServerConnection {
     }
 
     private func stop(error: Error?) {
+        stopLock.lock()
+        if hasStopped {
+            stopLock.unlock()
+            return
+        }
+        hasStopped = true
+        let callback = didStopCallback
+        didStopCallback = nil
+        stopLock.unlock()
+
         connection.stateUpdateHandler = nil
         connection.cancel()
-        if let didStopCallback = didStopCallback {
-            self.didStopCallback = nil
-            didStopCallback(error)
+        if let callback = callback {
+            callback(error)
         }
     }
 }

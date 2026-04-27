@@ -13,6 +13,7 @@ defmodule Mix.Tasks.Desktop.Install do
     update_config_exs_if_needed(host_project_config)
     update_endpoint_ex_if_needed(host_project_config)
     update_application_ex_if_needed(host_project_config, database)
+    update_mobile_reconnect_ex_if_needed(host_project_config)
     update_mix_exs_application_if_needed(host_project_config)
     update_mix_exs_deps_if_needed(host_project_config, database)
     update_repo_ex_if_needed(host_project_config, database)
@@ -74,6 +75,172 @@ defmodule Mix.Tasks.Desktop.Install do
 
       File.write!(path, updated_config_body)
     end
+  end
+
+  defp update_mobile_reconnect_ex_if_needed(%{
+         current_path: current_path,
+         app_name: app_name,
+         app_namespace: app_namespace
+       }) do
+    path = Path.join([current_path, "lib", app_name, "mobile_reconnect.ex"])
+
+    if File.exists?(path) do
+      IO.puts("mobile_reconnect.ex already exists, skipping...")
+    else
+      Owl.IO.puts([Owl.Data.tag("* creating ", :yellow), "mobile_reconnect.ex"])
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, mobile_reconnect_body(app_namespace))
+    end
+  end
+
+  defp mobile_reconnect_body(app_namespace) do
+    """
+    defmodule #{app_namespace}.MobileReconnect do
+      @moduledoc false
+
+      use GenServer
+
+      require Logger
+
+      @subscribe_retry_ms 500
+      @dedupe_window_ms 1_000
+
+      def start_link(opts \\ []) do
+        GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+      end
+
+      @impl true
+      def init(_opts) do
+        {:ok, %{last_reconnect_at: nil}, {:continue, :subscribe}}
+      end
+
+      @impl true
+      def handle_continue(:subscribe, state) do
+        {:noreply, ensure_subscription(state)}
+      end
+
+      @impl true
+      def handle_info(:subscribe, state) do
+        {:noreply, ensure_subscription(state)}
+      end
+
+      def handle_info(:reconnect, state) do
+        now = System.monotonic_time(:millisecond)
+
+        if recent_reconnect?(state.last_reconnect_at, now) do
+          Logger.debug("Mobile reconnect monitor ignored duplicate :reconnect event")
+          {:noreply, state}
+        else
+          case recover_http_listener() do
+            :ok ->
+              Logger.info("Mobile reconnect monitor restored HTTP listener")
+
+            {:error, reason} ->
+              Logger.error("Mobile reconnect monitor failed to restore HTTP listener: \#{inspect(reason)}")
+          end
+
+          {:noreply, %{state | last_reconnect_at: now}}
+        end
+      end
+
+      def handle_info(_message, state) do
+        {:noreply, state}
+      end
+
+      defp ensure_subscription(state) do
+        if Desktop.OS.type() == IOS do
+          try do
+            :ok = :wx.subscribe_events()
+            Logger.info("Mobile reconnect monitor subscribed to bridge events")
+            state
+          catch
+            :exit, reason ->
+              Logger.warning("Mobile reconnect monitor subscribe failed: \#{inspect(reason)}")
+              Process.send_after(self(), :subscribe, @subscribe_retry_ms)
+              state
+          end
+        else
+          state
+        end
+      end
+
+      defp recent_reconnect?(nil, _now), do: false
+      defp recent_reconnect?(last_reconnect_at, now), do: now - last_reconnect_at < @dedupe_window_ms
+
+      defp recover_http_listener do
+        cond do
+          Code.ensure_loaded?(Bandit.PhoenixAdapter) and
+              function_exported?(Bandit.PhoenixAdapter, :bandit_pid, 2) ->
+            recover_bandit_listener()
+
+          Code.ensure_loaded?(:ranch) ->
+            recover_ranch_listener()
+
+          true ->
+            {:error, :unsupported_http_adapter}
+        end
+      end
+
+      defp recover_bandit_listener do
+        with {:ok, bandit_pid} <- apply(Bandit.PhoenixAdapter, :bandit_pid, [#{app_namespace}Web.Endpoint, :http]),
+             :ok <- apply(ThousandIsland.Server, :suspend, [bandit_pid]),
+             :ok <- apply(ThousandIsland.Server, :resume, [bandit_pid]) do
+          :ok
+        else
+          reason ->
+            Logger.warning("Bandit suspend/resume failed during mobile reconnect: \#{inspect(reason)}")
+            restart_endpoint()
+        end
+      end
+
+      defp recover_ranch_listener do
+        with :ok <- apply(:ranch, :suspend_listener, [#{app_namespace}Web.Endpoint.HTTP]),
+             :ok <- apply(:ranch, :resume_listener, [#{app_namespace}Web.Endpoint.HTTP]) do
+          :ok
+        else
+          reason ->
+            Logger.warning("Ranch suspend/resume failed during mobile reconnect: \#{inspect(reason)}")
+            restart_endpoint()
+        end
+      end
+
+      defp restart_endpoint do
+        supervisor = #{app_namespace}.Supervisor
+        child_id = #{app_namespace}Web.Endpoint
+
+        with :ok <- terminate_endpoint(supervisor, child_id),
+             {:ok, _pid} <- restart_endpoint(supervisor, child_id) do
+          :ok
+        else
+          {:ok, _pid, _info} ->
+            :ok
+
+          {:error, :running} ->
+            :ok
+
+          {:error, reason} = error ->
+            Logger.error("Endpoint restart failed during mobile reconnect: \#{inspect(reason)}")
+            error
+        end
+      end
+
+      defp terminate_endpoint(supervisor, child_id) do
+        case Supervisor.terminate_child(supervisor, child_id) do
+          :ok -> :ok
+          {:error, :not_found} -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+      end
+
+      defp restart_endpoint(supervisor, child_id) do
+        case Supervisor.restart_child(supervisor, child_id) do
+          {:ok, pid} -> {:ok, pid}
+          {:ok, pid, info} -> {:ok, pid, info}
+          {:error, reason} -> {:error, reason}
+        end
+      end
+    end
+    """
   end
 
   defp update_mix_exs_application_if_needed(%{
@@ -216,6 +383,12 @@ defmodule Mix.Tasks.Desktop.Install do
               url: "http://localhost:\#{port}"
             ]
           })
+
+        if Desktop.OS.type() == IOS do
+          {:ok, _} = Supervisor.start_child(sup, #{app_namespace}.MobileReconnect)
+        end
+
+        {:ok, sup}
       end
 
       def config_change(changed, _new, removed) do
