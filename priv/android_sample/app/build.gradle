@@ -1,8 +1,268 @@
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
 plugins {
     alias(libs.plugins.android.application)
 }
 
-def erlangLibsDir = new File(project.rootDir, "erlang-libs")
+def readStrictFields = { File file ->
+    if (!file.isFile() || Files.isSymbolicLink(file.toPath())) {
+        throw new GradleException("Required runtime metadata is missing or unsafe: ${file.name}")
+    }
+
+    def fields = [:]
+    file.withReader("UTF-8") { reader ->
+        reader.eachLine { line ->
+            if (line.isEmpty()) return
+            int delimiter = line.indexOf("=")
+            if (delimiter <= 0) throw new GradleException("Malformed runtime metadata: ${file.name}")
+
+            def key = line.substring(0, delimiter)
+            def value = line.substring(delimiter + 1)
+            if (fields.containsKey(key)) throw new GradleException("Duplicate runtime metadata key: ${key}")
+            fields[key] = value
+        }
+    }
+    fields
+}
+
+def sha256File = { File file ->
+    def digest = MessageDigest.getInstance("SHA-256")
+    file.withInputStream { input ->
+        byte[] buffer = new byte[65536]
+        int count
+        while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count)
+    }
+    digest.digest().encodeHex().toString()
+}
+def sha256Text = { String value ->
+    MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8")).encodeHex().toString()
+}
+def hasSymlinkComponent = { File root, File candidate ->
+    def base = root.canonicalFile.toPath()
+    def target = candidate.absoluteFile.toPath().normalize()
+    if (!target.startsWith(base)) return true
+    def current = base
+    for (def segment : base.relativize(target)) {
+        current = current.resolve(segment)
+        if (Files.isSymbolicLink(current)) return true
+    }
+    false
+}
+
+def expectedAndroidAbi = [
+        "arm64-v8a": [target: "arm64", api: "26"],
+        "armeabi-v7a": [target: "arm", api: "26"],
+        "x86_64": [target: "x86_64", api: "26"]
+]
+def expectedRuntimeSourcePaths = [
+        "arm64-v8a": "aarch64-unknown-linux-android",
+        "armeabi-v7a": "arm-unknown-linux-androideabi",
+        "x86_64": "x86_64-pc-linux-android"
+]
+
+def runtimeSelectionFile = new File(project.rootDir, ".desktop-runtime/selection.properties")
+if (!runtimeSelectionFile.isFile() || Files.isSymbolicLink(runtimeSelectionFile.toPath())) {
+    throw new GradleException("No verified Android runtime is staged. Run mix desktop.runtime.stage first.")
+}
+
+def runtimeSelection = readStrictFields(runtimeSelectionFile)
+def runtimeStageId = runtimeSelection.get("stage_id", "")
+if (!(runtimeStageId ==~ /[0-9a-f]{64}/)) {
+    throw new GradleException("The selected Android runtime handoff is invalid.")
+}
+
+def runtimeStageDir = new File(project.rootDir, ".desktop-runtime/stages/${runtimeStageId}")
+def runtimeReceiptFile = new File(runtimeStageDir, "receipt.properties")
+if (!runtimeReceiptFile.isFile() || Files.isSymbolicLink(runtimeReceiptFile.toPath())) {
+    throw new GradleException("The selected Android runtime receipt is missing.")
+}
+
+def runtimeReceipt = readStrictFields(runtimeReceiptFile)
+def runtimeAbiCount = (runtimeReceipt["abi_count"] ?: "0").toInteger()
+if (runtimeAbiCount < 1 || runtimeAbiCount > 3) {
+    throw new GradleException("The selected Android runtime ABI set is invalid.")
+}
+def runtimeAbis = (0..<runtimeAbiCount).collect { runtimeReceipt["abi.${it}"] ?: "" }
+if (runtimeAbis.any { !(it in ["arm64-v8a", "armeabi-v7a", "x86_64"]) } || runtimeAbis.toSet().size() != runtimeAbis.size()) {
+    throw new GradleException("The selected Android runtime ABI set is invalid.")
+}
+def expectedRoles = runtimeReceipt["nif_profile"] in ["none", "turso_ex"] ? ["liberlang_static", "erts_runtime_archive"] :
+        runtimeReceipt["nif_profile"] == "exqlite" ? ["liberlang_static", "erts_runtime_archive", "nif_archive"] : []
+if (expectedRoles.isEmpty()) throw new GradleException("The selected runtime NIF profile is invalid.")
+def reservedRuntimeAsset = { String name ->
+    name.startsWith("desktop-runtime-") || name.startsWith("desktop-nif-") ||
+            (name ==~ /(?:arm64-v8a|armeabi-v7a|x86_64)-(?:runtime|nif-exqlite)\.zip/)
+}
+
+def verifiedRuntimeAssetsDir = layout.buildDirectory.dir("generated/desktopRuntimeAssets").get().asFile
+def generatedJniLibsDir = layout.buildDirectory.dir("generated/desktopRuntimeJniLibs").get().asFile
+
+def verifyRuntimeStage = {
+    def currentSelection = readStrictFields(runtimeSelectionFile)
+    if (runtimeSelection.size() != 1 || currentSelection != runtimeSelection ||
+            currentSelection["stage_id"] != runtimeStageId) {
+        throw new GradleException("The selected runtime handoff changed after Gradle configuration.")
+    }
+    def currentReceipt = readStrictFields(runtimeReceiptFile)
+    if (currentReceipt != runtimeReceipt || currentReceipt["format"] != "elixir-desktop-runtime-handoff" ||
+            currentReceipt["schema_version"] != "1" || currentReceipt["stage_id"] != runtimeStageId ||
+            currentReceipt["abi_count"] != runtimeAbiCount.toString()) {
+        throw new GradleException("The selected runtime receipt changed or is invalid.")
+    }
+
+    def stageRoot = runtimeStageDir.canonicalFile
+    if (hasSymlinkComponent(project.rootDir, runtimeStageDir) || !stageRoot.isDirectory()) {
+        throw new GradleException("The selected runtime stage directory is unsafe.")
+    }
+    def profileMarker = new File(project.rootDir.parentFile.parentFile, ".desktop-runtime-profile")
+    if (!profileMarker.isFile() || Files.isSymbolicLink(profileMarker.toPath()) ||
+            sha256File(profileMarker) != currentReceipt["profile_marker_sha256"]) {
+        throw new GradleException("The selected runtime profile marker does not match its receipt.")
+    }
+    def manifestFile = new File(stageRoot, "runtime.manifest")
+    def manifestFields = readStrictFields(manifestFile)
+    if (sha256File(manifestFile) != currentReceipt["manifest_sha256"] ||
+            manifestFields["manifest_format"] != "elixir-desktop-runtime-manifest" ||
+            manifestFields["schema_version"] != "1" || manifestFields["platform"] != "android" ||
+            manifestFields["context.otp_release"] != currentReceipt["otp_release"] ||
+            manifestFields["context.elixir_version"] != currentReceipt["elixir_version"] ||
+            manifestFields["context.nif.profile"] != currentReceipt["nif_profile"]) {
+        throw new GradleException("The staged runtime manifest does not match its receipt.")
+    }
+
+    def artifactIndexes = (manifestFields.keySet().collect { key ->
+        def match = key =~ /^artifact\.(\d+)\.role$/
+        match.matches() ? match[0][1].toInteger() : null
+    }.findAll { it != null }).sort()
+    if (artifactIndexes != (0..<artifactIndexes.size()).toList()) {
+        throw new GradleException("The staged runtime manifest artifact list is incomplete.")
+    }
+
+    def records = []
+    def buildIds = []
+    runtimeAbis.eachWithIndex { abi, abiIndex ->
+        def abiSpec = expectedAndroidAbi[abi]
+        def manifestTargets = (0..64).findAll { index -> manifestFields["context.target.${index}.abi"] == abi }
+        if (manifestTargets.size() != 1) throw new GradleException("The staged ABI manifest is ambiguous.")
+        def targetIndex = manifestTargets[0]
+        def erts = currentReceipt["abi.${abiIndex}.erts_version"]
+        if (!erts || erts != currentReceipt["erts_version"] ||
+                manifestFields["context.target.${targetIndex}.id"] != abiSpec.target ||
+                manifestFields["context.target.${targetIndex}.api"] != abiSpec.api ||
+                manifestFields["context.target.${targetIndex}.erts_version"] != erts ||
+                manifestFields["context.target.${targetIndex}.build_id"] != currentReceipt["abi.${abiIndex}.build_id"]) {
+            throw new GradleException("The staged ABI runtime identity does not match its receipt.")
+        }
+
+        def artifactCount = (currentReceipt["abi.${abiIndex}.artifact_count"] ?: "0").toInteger()
+        if (artifactCount != expectedRoles.size()) throw new GradleException("The staged ABI artifact set is incomplete.")
+
+        def abiRecords = []
+        (0..<artifactCount).each { artifactIndex ->
+            def prefix = "abi.${abiIndex}.artifact.${artifactIndex}"
+            def role = currentReceipt["${prefix}.role"]
+            def relative = currentReceipt["${prefix}.path"]
+            def digest = currentReceipt["${prefix}.sha256"]
+            def size = currentReceipt["${prefix}.size_bytes"]
+            def expectedPath = role == "liberlang_static" ? "erlang-libs/${abi}/liberlang.a" :
+                    role == "erts_runtime_archive" ? "assets/desktop-runtime-${abi}.zip" :
+                    role == "nif_archive" ? "assets/desktop-nif-${abi}-exqlite.zip" : null
+            if (!(role in expectedRoles) || relative != expectedPath || !(digest ==~ /[0-9a-f]{64}/) ||
+                    !(size ==~ /[0-9]+/)) {
+                throw new GradleException("The staged runtime artifact receipt is invalid.")
+            }
+
+            def source = new File(stageRoot, relative)
+            def canonical = source.canonicalFile
+            if (!canonical.path.startsWith(stageRoot.path + File.separator) ||
+                    hasSymlinkComponent(stageRoot, source) || !source.isFile() ||
+                    source.length().toString() != size || sha256File(source) != digest) {
+                throw new GradleException("A staged runtime artifact no longer matches its recorded hash.")
+            }
+
+            def manifestMatches = artifactIndexes.findAll { index ->
+                manifestFields["artifact.${index}.abi"] == abi &&
+                        manifestFields["artifact.${index}.target"] == abiSpec.target &&
+                        manifestFields["artifact.${index}.role"] == role
+            }
+            if (manifestMatches.size() != 1) throw new GradleException("The staged manifest artifact set is ambiguous.")
+            def manifestArtifact = manifestMatches[0]
+            def expectedSourcePath = role == "liberlang_static" ? "${expectedRuntimeSourcePaths[abi]}/liberlang.a" :
+                    role == "erts_runtime_archive" ? "${abi}-runtime.zip" :
+                    role == "nif_archive" ? "${abi}-nif-exqlite.zip" : null
+            if (manifestFields["artifact.${manifestArtifact}.path"] != expectedSourcePath ||
+                    manifestFields["artifact.${manifestArtifact}.sha256"] != digest ||
+                    manifestFields["artifact.${manifestArtifact}.size_bytes"] != size) {
+                throw new GradleException("The staged manifest artifact does not match its receipt.")
+            }
+
+            def record = [abi: abi, abiIndex: abiIndex, role: role, file: source, path: relative,
+                          sha256: digest, size: size]
+            abiRecords << record
+            records << record
+        }
+
+        if (abiRecords.collect { it.role }.sort() != expectedRoles.sort()) {
+            throw new GradleException("The staged ABI artifact roles are incomplete or duplicated.")
+        }
+
+        def artifactByRole = abiRecords.collectEntries { record -> [(record.role): record] }
+        def namespacePrefix = "context.target.${targetIndex}.turso_namespace."
+        def namespaceKeys = [
+                "algorithm", "input_sha256", "output_sha256", "output_size_bytes",
+                "namespace_symbol_count", "namespace_object_count", "tool_ar_path",
+                "tool_ar_sha256", "tool_nm_path", "tool_nm_sha256", "tool_objcopy_path",
+                "tool_objcopy_sha256"
+        ]
+        def namespaceIdentity = currentReceipt["nif_profile"] == "turso_ex" ?
+                namespaceKeys.collect { key -> manifestFields[namespacePrefix + key] ?: "" } :
+                Collections.nCopies(12, "-")
+        def assetInputSha = currentReceipt["nif_profile"] == "turso_ex" ?
+                (manifestFields["context.nif.0.asset_archive.sha256"] ?: "") : "-"
+        def expectedBuildId = sha256Text(([
+                "android-runtime-build-v2",
+                abiSpec.target,
+                abi,
+                abiSpec.api,
+                currentReceipt["otp_release"],
+                erts,
+                currentReceipt["elixir_version"],
+                currentReceipt["nif_profile"],
+                manifestFields["context.otp_checkout_commit"],
+                artifactByRole["liberlang_static"].sha256,
+                artifactByRole["erts_runtime_archive"].sha256,
+                artifactByRole["nif_archive"]?.sha256 ?: "-",
+                assetInputSha
+        ] + namespaceIdentity).join("\n"))
+        if (expectedBuildId != currentReceipt["abi.${abiIndex}.build_id"]) {
+            throw new GradleException("The staged runtime build identity does not match its artifact hashes.")
+        }
+        buildIds << "${abi}=${expectedBuildId}"
+    }
+
+    def selectedManifestArtifacts = artifactIndexes.findAll { index ->
+        manifestFields["artifact.${index}.abi"] in runtimeAbis &&
+                manifestFields["artifact.${index}.role"] in expectedRoles
+    }
+    def otherManifestArtifacts = artifactIndexes - selectedManifestArtifacts
+    if (selectedManifestArtifacts.size() != records.size() ||
+            otherManifestArtifacts.any { index ->
+                manifestFields["artifact.${index}.role"] != "runtime_archive" ||
+                        manifestFields["artifact.${index}.abi"] != null ||
+                        manifestFields["artifact.${index}.target"] != null
+            }) {
+        throw new GradleException("The staged manifest contains unexpected runtime artifacts.")
+    }
+    if (sha256Text(([currentReceipt["profile_marker_sha256"]] + buildIds.sort()).join("\n")) != runtimeStageId) {
+        throw new GradleException("The selected runtime stage ID does not match its receipt identities.")
+    }
+    records
+}
 
 android {
     namespace 'com.example.template_app'
@@ -28,18 +288,23 @@ android {
     // packages them in the native library directory (which is executable).
     // Bridge.kt creates symlinks from bin/<name> -> nativeDir/lib__<name>.so
     tasks.register("extractRuntimeBinaries") {
-        def assetsDir = file("src/main/assets")
-        def jniLibsDir = file("src/main/jniLibs")
-        def abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+        def jniLibsDir = generatedJniLibsDir
+        def abis = runtimeAbis
         def elfBinaries = ["inet_gethost", "erl_child_setup", "heart", "epmd", "erlexec"]
 
-        inputs.dir(assetsDir)
+        inputs.file(runtimeReceiptFile)
+        inputs.file(new File(runtimeStageDir, "runtime.manifest"))
         outputs.dir(jniLibsDir)
+        outputs.upToDateWhen { false }
+
+        dependsOn("stageVerifiedRuntimeAssets")
 
         doLast {
+            verifyRuntimeStage()
+            delete(jniLibsDir)
             abis.each { abi ->
-                def zipFile = new File(assetsDir, "${abi}-runtime.zip")
-                if (!zipFile.exists()) return
+                def zipFile = new File(verifiedRuntimeAssetsDir, "desktop-runtime-${abi}.zip")
+                if (!zipFile.isFile()) throw new GradleException("A verified runtime ZIP is missing for ${abi}.")
 
                 def outDir = new File(jniLibsDir, abi)
                 outDir.mkdirs()
@@ -74,7 +339,11 @@ android {
         }
     }
 
-    defaultConfig {
+    tasks.named("extractRuntimeBinaries").configure {
+        dependsOn(tasks.named("buildElixirRelease"))
+    }
+
+        defaultConfig {
         applicationId "com.example.template_app"
         minSdk 26
         targetSdk 36
@@ -82,7 +351,7 @@ android {
         versionName "1.0"
 
         ndk {
-            abiFilters "armeabi-v7a", "arm64-v8a" , "x86_64"
+            abiFilters(*runtimeAbis)
              stl "c++_shared"
         }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
@@ -121,6 +390,166 @@ android {
             useLegacyPackaging = true
         }
     }
+
+    sourceSets {
+        main {
+            assets.srcDirs = [verifiedRuntimeAssetsDir]
+            jniLibs.srcDir generatedJniLibsDir
+        }
+    }
+}
+
+tasks.register("stageVerifiedRuntimeAssets") {
+    inputs.file(runtimeReceiptFile)
+    inputs.file(new File(runtimeStageDir, "runtime.manifest"))
+    outputs.dir(verifiedRuntimeAssetsDir)
+    outputs.upToDateWhen { false }
+
+    doLast {
+        def records = verifyRuntimeStage()
+        delete(verifiedRuntimeAssetsDir)
+        verifiedRuntimeAssetsDir.mkdirs()
+
+        def sourceAssets = file("src/main/assets")
+        if (sourceAssets.exists()) {
+            if (Files.isSymbolicLink(sourceAssets.toPath()) || !sourceAssets.isDirectory()) {
+                throw new GradleException("The Android source assets directory is unsafe.")
+            }
+            sourceAssets.eachFileRecurse { source ->
+                if (Files.isSymbolicLink(source.toPath())) {
+                    throw new GradleException("A symbolic link is not allowed in Android source assets.")
+                }
+                if (source.isFile() && !reservedRuntimeAsset(source.name)) {
+                    def relative = sourceAssets.toPath().relativize(source.toPath()).toString()
+                    def destination = new File(verifiedRuntimeAssetsDir, relative)
+                    destination.parentFile.mkdirs()
+                    Files.copy(source.toPath(), destination.toPath())
+                }
+            }
+        }
+
+        records.findAll { it.role in ["erts_runtime_archive", "nif_archive"] }.each { record ->
+            def snapshot = new File(verifiedRuntimeAssetsDir, record.file.name)
+            Files.copy(record.file.toPath(), snapshot.toPath())
+            if (snapshot.length().toString() != record.size || sha256File(snapshot) != record.sha256) {
+                throw new GradleException("The copied runtime asset failed its staged receipt check.")
+            }
+        }
+    }
+}
+
+def verifyRuntimeApkEntries = { File apk, List records ->
+    if (!apk.isFile() || Files.isSymbolicLink(apk.toPath())) {
+        throw new GradleException("A packaged APK is missing or unsafe.")
+    }
+
+    def expectedAssets = records.findAll { it.role in ["erts_runtime_archive", "nif_archive"] }
+            .collectEntries { record -> [("assets/${record.file.name}"): record] }
+    new ZipFile(apk).withCloseable { zip ->
+        def entries = [:].withDefault { [] }
+        def enumeration = zip.entries()
+        while (enumeration.hasMoreElements()) {
+            def entry = enumeration.nextElement()
+            entries[entry.name] << entry
+        }
+
+        expectedAssets.each { path, record ->
+            if (entries[path].size() != 1) throw new GradleException("The APK is missing a unique verified runtime asset.")
+            def entry = entries[path][0]
+            def digest = MessageDigest.getInstance("SHA-256")
+            zip.getInputStream(entry).withCloseable { input ->
+                byte[] buffer = new byte[65536]
+                int count
+                while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count)
+            }
+            if (entry.size.toString() != record.size || digest.digest().encodeHex().toString() != record.sha256) {
+                throw new GradleException("An APK runtime asset hash differs from its selected receipt.")
+            }
+        }
+
+        def packagedRuntimeAssets = entries.keySet().findAll { it ==~ /assets\/desktop-runtime-.+\.zip/ }.sort()
+        def expectedRuntimeAssets = expectedAssets.keySet().findAll { it.startsWith("assets/desktop-runtime-") }.sort()
+        def packagedNifAssets = entries.keySet().findAll { it ==~ /assets\/desktop-nif-.+\.zip/ }.sort()
+        def expectedNifAssets = expectedAssets.keySet().findAll { it.startsWith("assets/desktop-nif-") }.sort()
+        if (packagedRuntimeAssets != expectedRuntimeAssets || packagedNifAssets != expectedNifAssets ||
+                entries.keySet().any { it ==~ /assets\/(arm64-v8a|armeabi-v7a|x86_64)-(runtime|nif-exqlite)\.zip/ }) {
+            throw new GradleException("The APK contains stale or unexpected Android runtime assets.")
+        }
+    }
+}
+
+def verifyRuntimeApkVariant = { String variant ->
+    def records = verifyRuntimeStage()
+    def apkDir = layout.buildDirectory.dir("outputs/apk/${variant}").get().asFile
+    def apks = apkDir.isDirectory() ? apkDir.listFiles()?.findAll { it.name.endsWith(".apk") }.sort { it.name } : []
+    if (!apks || apks.any { Files.isSymbolicLink(it.toPath()) }) {
+        throw new GradleException("The ${variant} APK output is missing or unsafe after packaging.")
+    }
+    apks.each { apk -> verifyRuntimeApkEntries(apk, records) }
+}
+
+tasks.register("verifyDebugRuntimeApk") {
+    doLast { verifyRuntimeApkVariant("debug") }
+}
+
+tasks.register("verifyReleaseRuntimeApk") {
+    doLast { verifyRuntimeApkVariant("release") }
+}
+
+tasks.register("verifyRuntimeApkVerifierFixtures") {
+    doLast {
+        def fixtureRoot = layout.buildDirectory.dir("tmp/runtime-apk-verifier-fixtures").get().asFile
+        fixtureRoot.deleteDir()
+        fixtureRoot.mkdirs()
+        def runtimeBytes = "verified runtime fixture".getBytes("UTF-8")
+        def runtimeFile = new File(fixtureRoot, "desktop-runtime-arm64-v8a.zip")
+        runtimeFile.bytes = runtimeBytes
+        def record = [
+                role: "erts_runtime_archive",
+                file: runtimeFile,
+                size: runtimeBytes.length.toString(),
+                sha256: MessageDigest.getInstance("SHA-256").digest(runtimeBytes).encodeHex().toString()
+        ]
+
+        ["debug", "release"].each { variant ->
+            def apk = new File(fixtureRoot, "${variant}.apk")
+            new ZipOutputStream(new FileOutputStream(apk)).withCloseable { zip ->
+                zip.putNextEntry(new ZipEntry("assets/${runtimeFile.name}"))
+                zip.write(runtimeBytes)
+                zip.closeEntry()
+            }
+            verifyRuntimeApkEntries(apk, [record])
+        }
+
+        def staleApk = new File(fixtureRoot, "stale.apk")
+        new ZipOutputStream(new FileOutputStream(staleApk)).withCloseable { zip ->
+            [["assets/${runtimeFile.name}", runtimeBytes], ["assets/arm64-v8a-runtime.zip", runtimeBytes]].each { item ->
+                zip.putNextEntry(new ZipEntry(item[0]))
+                zip.write(item[1])
+                zip.closeEntry()
+            }
+        }
+        boolean staleRejected = false
+        try { verifyRuntimeApkEntries(staleApk, [record]) } catch (GradleException) { staleRejected = true }
+        if (!staleRejected) throw new GradleException("Runtime APK fixture failed to reject a stale legacy asset.")
+
+        def mismatchedApk = new File(fixtureRoot, "mismatched.apk")
+        new ZipOutputStream(new FileOutputStream(mismatchedApk)).withCloseable { zip ->
+            zip.putNextEntry(new ZipEntry("assets/${runtimeFile.name}"))
+            zip.write("changed runtime".getBytes("UTF-8"))
+            zip.closeEntry()
+        }
+        boolean hashMismatchRejected = false
+        try { verifyRuntimeApkEntries(mismatchedApk, [record]) } catch (GradleException) { hashMismatchRejected = true }
+        if (!hashMismatchRejected) throw new GradleException("Runtime APK fixture failed to reject an asset hash mismatch.")
+
+        fixtureRoot.deleteDir()
+    }
+}
+
+tasks.matching { it.name in ["assembleDebug", "assembleRelease"] }.configureEach {
+    def variant = it.name == "assembleDebug" ? "debug" : "release"
+    finalizedBy(tasks.named(variant == "debug" ? "verifyDebugRuntimeApk" : "verifyReleaseRuntimeApk"))
 }
 
 dependencies {

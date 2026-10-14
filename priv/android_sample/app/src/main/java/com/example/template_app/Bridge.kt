@@ -27,7 +27,6 @@ import kotlin.concurrent.thread
 import java.io.*
 import java.util.*
 import java.util.concurrent.locks.ReentrantLock
-import java.util.zip.ZipInputStream
 import androidx.core.net.toUri
 
 
@@ -95,7 +94,7 @@ class Bridge(
             throw Exception("Could not find any supported ABI")
         }
 
-        val runtime = "$prefix-runtime"
+        val runtime = "desktop-runtime-$prefix"
 
         thread(start = true) {
             val packageInfo = applicationContext.packageManager
@@ -121,7 +120,11 @@ class Bridge(
 
             Os.setenv("UPDATE_DIR", "$releaseDir/update/", false)
             Os.setenv("BINDIR", binDir, false)
-            Os.setenv("LIBERLANG", "$nativeDir/liberlang.so", false)
+            if (nativeDir != null) {
+                val beamLibrary = "$nativeDir/liberlang.so"
+                Os.setenv("LIBERLANG", beamLibrary, false)
+                Os.setenv("RUSTLER_BEAM_LIBRARY_PATH", beamLibrary, false)
+            }
 
             if (!doneFile.exists()) {
                 File(binDir).mkdirs()
@@ -130,7 +133,7 @@ class Bridge(
                         ?.forEach { lib ->
                             val parts = lib.split("-")
                             val name = parts[0]
-                            val nif = "$prefix-nif-$name"
+                            val nif = "desktop-nif-$prefix-$name"
                             unpackAsset("$releaseDir/lib/$lib/priv", nif)
                         }
 
@@ -164,9 +167,25 @@ class Bridge(
             }
             Os.setenv("LOG_DIR", logdir!!, true)
             Log.d("ERLANG", "Starting beam...")
-            val ret = startErlang(releaseDir, logdir)
+            val runtimeConfig = applicationContext.assets.open("desktop_runtime.conf").use { input ->
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (output.size() + count > 4096) {
+                        throw IllegalStateException("desktop_runtime.conf exceeds 4096 bytes")
+                    }
+                    output.write(buffer, 0, count)
+                }
+                output.toByteArray().toString(Charsets.UTF_8)
+            }
+            val ret = startErlang(releaseDir, logdir, runtimeConfig)
             Log.d("ERLANG", ret)
             if (ret != "ok") {
+                if (ret.startsWith("runtime_config_error:")) {
+                    Log.e("BridgeLifecycle", "event=runtime_config_rejected")
+                }
                 throw Exception(ret)
             }
         }
@@ -182,48 +201,7 @@ class Bridge(
     }
 
     private fun unpackZip(releaseDir: String, inputStream: InputStream): Boolean {
-        File(releaseDir).mkdirs()
-        try
-        {
-            val zis = ZipInputStream(BufferedInputStream(inputStream))
-            val buffer = ByteArray(1024)
-
-            var ze =  zis.nextEntry
-            while (ze != null)
-            {
-                val filename = ze.name
-
-                // Need to create directories if not exists, or
-                // it will generate an Exception...
-                val fullpath = "$releaseDir/$filename"
-                if (ze.isDirectory) {
-                    File(fullpath).mkdirs()
-                    zis.closeEntry()
-                    ze =  zis.nextEntry
-                    continue
-                }
-
-                val fout = FileOutputStream(fullpath)
-                var count = zis.read(buffer)
-                while (count != -1) {
-                    fout.write(buffer, 0, count)
-                    count = zis.read(buffer)
-                }
-
-                fout.close()
-                zis.closeEntry()
-                ze = zis.nextEntry
-            }
-
-            zis.close()
-        }
-        catch(e: IOException)
-        {
-            e.printStackTrace()
-            return false
-        }
-
-        return true
+        return SafeZipExtractor.extract(File(releaseDir), inputStream)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -521,7 +499,7 @@ class Bridge(
      * A native method that is implemented by the 'native-lib' native library,
      * which is packaged with this application.
      */
-    private external fun startErlang(releaseDir: String, logdir: String): String
+    private external fun startErlang(releaseDir: String, logdir: String, runtimeConfig: String): String
 
     companion object {
         // Used to load the 'app' library on application startup.

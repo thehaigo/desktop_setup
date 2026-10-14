@@ -10,18 +10,25 @@ defmodule Mix.Tasks.Desktop.Setup.Android do
       OptionParser.parse(args, strict: [host_project_config: :string, task_settings: :string])
 
     host_project_config = DesktopSetup.Util.get_host_project_config(parsed_args)
-    Owl.IO.puts([Owl.Data.tag("* generating ", :green), "Android project files"])
 
-    if !File.exists?(host_project_config.native_path <> "/android") do
-      make_native_project_dir(host_project_config)
-      copy_android_files(host_project_config)
-      prepare_source_files(host_project_config)
-      rename_sources_directory(host_project_config)
-    else
-      IO.puts("Android Project already created, skipping...")
+    case DesktopSetup.AndroidNifAssets.read_profile(host_project_config.current_path) do
+      {:ok, nif_profile} ->
+        Owl.IO.puts([Owl.Data.tag("* generating ", :green), "Android project files"])
+
+        if !File.exists?(host_project_config.native_path <> "/android") do
+          make_native_project_dir(host_project_config)
+          copy_android_files(host_project_config, nif_profile)
+          prepare_source_files(host_project_config)
+          rename_sources_directory(host_project_config)
+        else
+          IO.puts("Android Project already created, skipping...")
+        end
+
+        :ok
+
+      {:error, message} ->
+        Mix.raise(message)
     end
-
-    :ok
   end
 
   defp make_native_project_dir(%{native_path: native_path}) do
@@ -30,12 +37,18 @@ defmodule Mix.Tasks.Desktop.Setup.Android do
     |> File.mkdir_p()
   end
 
-  defp copy_android_files(%{native_path: native_path}) do
+  defp copy_android_files(%{native_path: native_path}, nif_profile) do
     priv_dir = :code.priv_dir(:desktop_setup)
     native_project_dir = Path.join(native_path, "android")
     android_sample_path = Path.join(priv_dir, "android_sample")
 
-    File.cp_r(android_sample_path, native_project_dir)
+    File.cp_r!(android_sample_path, native_project_dir)
+    DesktopSetup.RuntimeConfig.copy_android_files!(native_project_dir)
+
+    case DesktopSetup.AndroidNifAssets.apply_profile(nif_profile, native_project_dir) do
+      :ok -> :ok
+      {:error, message} -> Mix.raise(message)
+    end
   end
 
   defp prepare_source_files(%{native_path: native_path} = host_project_config) do
@@ -49,6 +62,7 @@ defmodule Mix.Tasks.Desktop.Setup.Android do
       "app/src/main/java/com/example/template_app",
       "app/src/main/java/com/example/template_app/Bridge.kt",
       "app/src/main/java/com/example/template_app/MainActivity.kt",
+      "app/src/main/java/com/example/template_app/SafeZipExtractor.kt",
       "app/src/main/res/values/strings.xml",
       "app/src/main/res/values/themes.xml",
       "app/src/main/res/values-night/themes.xml",
@@ -78,7 +92,54 @@ defmodule Mix.Tasks.Desktop.Setup.Android do
       |> String.replace("TemplateApp", task_settings.app_namespace)
       |> String.replace("template_app", replace_name)
 
+    body =
+      if Path.basename(source_file) == "native-lib.cpp" do
+        symbol =
+          "Java_" <>
+            jni_mangle_binary_name("com.example.#{replace_name}.Bridge") <> "_startErlang"
+
+        String.replace(body, "Java_TEMPLATE_PACKAGE_Bridge_startErlang", symbol)
+      else
+        body
+      end
+
     File.write!(source_file, body)
+  end
+
+  @doc false
+  def jni_mangle_binary_name(binary_name) when is_binary(binary_name) do
+    binary_name
+    |> String.codepoints()
+    |> Enum.map_join(&jni_mangle_codepoint/1)
+  end
+
+  defp jni_mangle_codepoint("."), do: "_"
+  defp jni_mangle_codepoint("/"), do: "_"
+  defp jni_mangle_codepoint("_"), do: "_1"
+  defp jni_mangle_codepoint(";"), do: "_2"
+  defp jni_mangle_codepoint("["), do: "_3"
+
+  defp jni_mangle_codepoint(<<codepoint::utf8>>) when codepoint < 128 do
+    if (codepoint >= ?a and codepoint <= ?z) or (codepoint >= ?A and codepoint <= ?Z) or
+         (codepoint >= ?0 and codepoint <= ?9) do
+      <<codepoint>>
+    else
+      jni_escape_codepoint(codepoint)
+    end
+  end
+
+  defp jni_mangle_codepoint(<<codepoint::utf8>>) when codepoint <= 0xFFFF,
+    do: jni_escape_codepoint(codepoint)
+
+  defp jni_mangle_codepoint(<<codepoint::utf8>>) do
+    value = codepoint - 0x10000
+    high = 0xD800 + div(value, 0x400)
+    low = 0xDC00 + rem(value, 0x400)
+    jni_escape_codepoint(high) <> jni_escape_codepoint(low)
+  end
+
+  defp jni_escape_codepoint(codepoint) do
+    "_0" <> (Integer.to_string(codepoint, 16) |> String.pad_leading(4, "0"))
   end
 
   defp rename_sources_directory(%{app_name: app_name, native_path: native_path}) do

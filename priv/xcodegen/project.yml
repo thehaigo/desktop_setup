@@ -13,10 +13,20 @@ targets:
       - ${DESKTOP_APP_NAME}
       - native-lib.cpp
       - native-lib.hpp
+      - desktop_runtime_config.hpp
+      - desktop_status_startup.hpp
       - example-Bridging-Header.h
+    resources:
+      - path: ${DESKTOP_APP_NAME}/desktop_runtime.conf
     settings:
-      PRODUCT_BUNDLE_IDENTIFIER: ${DESKTOP_BUNDLE_IDENTIFIER}
-      SWIFT_OBJC_BRIDGING_HEADER: example-Bridging-Header.h
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ${DESKTOP_BUNDLE_IDENTIFIER}
+        SWIFT_OBJC_BRIDGING_HEADER: example-Bridging-Header.h
+      configs:
+        Debug:
+          GCC_PREPROCESSOR_DEFINITIONS:
+            - "$(inherited)"
+            - ELIXIRDESKTOP_DEV_STATUS_ENABLED=1
     dependencies:
       - framework: "Carthage/Build/ZIPFoundation.xcframework"
         embed: true

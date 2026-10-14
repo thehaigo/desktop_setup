@@ -3,6 +3,10 @@
 #include <thread>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <algorithm>
+#include <sys/stat.h>
+#include "desktop_runtime_config.hpp"
+#include "desktop_status_startup.hpp"
 
 std::string jstring2string(JNIEnv *env, jstring jStr);
 int start_logger();
@@ -26,15 +30,24 @@ void test_nif(std::string nif)
     }
 
     void* sym = dlsym(lib, "nif_init");
-    printf("%s: nif_init() => %lx\n", nif.c_str(), sym);
+    printf("%s: nif_init() => %p\n", nif.c_str(), sym);
 
     // dlclose(lib);
 }
 
 #define ERROR(x) { printf(x); return x; }
 
-const char* startErlang(std::string root_dir, std::string log_dir)
+const char* startErlang(std::string root_dir, std::string log_dir,
+                        const std::string& config_contents)
 {
+    desktop_runtime_config::Config runtime_config;
+    std::string config_error;
+    if (!desktop_runtime_config::parse(config_contents, runtime_config, config_error)) {
+        static std::string runtime_status;
+        runtime_status = "runtime_config_error:" + config_error;
+        return runtime_status.c_str();
+    }
+
     ensure_slash(root_dir);
     ensure_slash(log_dir);
     log_file = log_dir + "elixir.log";
@@ -96,7 +109,7 @@ const char* startErlang(std::string root_dir, std::string log_dir)
         update_dir = root_dir + "update";
     }
 
-    const char *args[] = {
+    const std::vector<std::string> base_args = {
             "test_main",
             "-sbwt",
             "none",
@@ -150,20 +163,77 @@ const char* startErlang(std::string root_dir, std::string log_dir)
             "--no-halt",
     };
 
+    std::vector<std::string> launch_args = base_args;
+#if defined(ELIXIRDESKTOP_DEV_STATUS_ENABLED)
+    std::string status_root;
+    std::string status_error;
+    if (!desktop_status_startup::prepare_launch(home_dir, launch_args, status_root, status_error)) {
+        static std::string status_failure;
+        status_failure = "runtime_config_error:native_status_args_invalid";
+        return status_failure.c_str();
+    }
+    std::string iex_root;
+    std::string iex_error;
+    if (!desktop_status_startup::prepare_iex_launch(home_dir, launch_args, iex_root, iex_error)) {
+        static std::string iex_failure;
+        iex_failure = "runtime_config_error:native_iex_args_invalid";
+        return iex_failure.c_str();
+    }
+    if (!status_root.empty() && !iex_root.empty()) {
+        static std::string dev_failure;
+        dev_failure = "runtime_config_error:native_dev_bootstrap_conflict";
+        return dev_failure.c_str();
+    }
+    if (!desktop_status_startup::publish_status_root(status_root)) {
+        static std::string status_failure;
+        status_failure = "runtime_config_error:native_status_environment_invalid";
+        return status_failure.c_str();
+    }
+    if (!desktop_status_startup::publish_iex_root(iex_root)) {
+        static std::string iex_failure;
+        iex_failure = "runtime_config_error:native_iex_environment_invalid";
+        return iex_failure.c_str();
+    }
+#endif
+
+    std::vector<std::string> args;
+    if (!desktop_runtime_config::build_argv(launch_args, runtime_config, args, config_error)) {
+        static std::string runtime_status;
+        runtime_status = "runtime_config_error:native_argv_invalid";
+        return runtime_status.c_str();
+    }
+
+    const std::vector<std::string> config_keys = runtime_config.keys();
+    printf("event=runtime_config_loaded config_keys=");
+    if (config_keys.empty()) {
+        printf("defaults\n");
+    } else {
+        for (size_t i = 0; i < config_keys.size(); ++i) {
+            if (i > 0) printf(",");
+            printf("%s", config_keys[i].c_str());
+        }
+        printf("\n");
+    }
+
+    // erl_start accepts mutable char**; keep owned buffers alive through the call.
+    desktop_runtime_config::MutableArgv argv(args);
+
     // std::thread erlang(run_erlang);
     // erlang.detach();
-    startfun(sizeof(args) / sizeof(args[0]), (char **)args);
+    startfun(argv.argc(), argv.data());
     return "ok";
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_example_template_app_Bridge_startErlang(
+Java_TEMPLATE_PACKAGE_Bridge_startErlang(
         JNIEnv* env,
-        jobject /* this */, jstring release_dir, jstring log_dir) {
+        jobject /* this */, jstring release_dir, jstring log_dir,
+        jstring runtime_config) {
 
     std::string home = jstring2string(env, release_dir);
     std::string logs = jstring2string(env, log_dir);
-    return env->NewStringUTF(startErlang(home, logs));
+    std::string config = jstring2string(env, runtime_config);
+    return env->NewStringUTF(startErlang(home, logs, config));
 }
 
 std::string jstring2string(JNIEnv *env, jstring jStr) {
