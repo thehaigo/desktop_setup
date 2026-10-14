@@ -13,7 +13,8 @@ import WebKit
 
 final class WebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     var webview: WKWebView
-    var finish: (() -> ())?
+    var finish: ((WKWebView, WKNavigation?) -> Void)?
+    var fail: ((WKWebView, WKNavigation?, Error) -> Void)?
     
     override init() {
         // Enable javascript in WKWebView to interact with the web app
@@ -94,8 +95,12 @@ final class WebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
         config.userContentController.addUserScript(script)
     }
     
-    func onFinish(finish: @escaping () -> ()) {
+    func onFinish(finish: @escaping (WKWebView, WKNavigation?) -> Void) {
         self.finish = finish
+    }
+
+    func onFail(fail: @escaping (WKWebView, WKNavigation?, Error) -> Void) {
+        self.fail = fail
     }
 
     func evaluateJavaScript(_ script: String) {
@@ -111,8 +116,20 @@ final class WebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     func webView(_ webView: WKWebView,
                           didFinish navigation: WKNavigation!) {
         if let fun = self.finish {
-            fun()
+            fun(webView, navigation)
         }
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFail navigation: WKNavigation!,
+                 withError error: Error) {
+        fail?(webView, navigation, error)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        fail?(webView, navigation, error)
     }
     
     // MARK: - WKUIDelegate (JS alert / confirm / prompt)
@@ -203,10 +220,12 @@ final class WebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
             print("JavaScript error: \(error)")
         case "forceReconnect":
             print("[WebView] forceReconnect called from JS")
-            // Bridge経由で接続を強制リセットしてWebViewを再読み込み
+            let generation = (message.body as? [String: Any])?["generation"] as? String
             DispatchQueue.main.async {
                 if let bridge = Bridge.instance {
-                    bridge.forceReconnect()
+                    if let generation = generation {
+                        bridge.forceReconnect(generationID: generation, sourceWebView: message.webView)
+                    }
                 } else {
                     // Bridgeがない場合はフォールバックでリロード
                     self.webview.reload()

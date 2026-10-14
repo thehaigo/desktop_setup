@@ -9,6 +9,8 @@ import Foundation
 import Network
 import ZIPFoundation
 import SwiftUI
+import OSLog
+import WebKit
 
 enum BridgeError: LocalizedError {
     case missingAppZip
@@ -25,9 +27,16 @@ enum BridgeError: LocalizedError {
 }
 
 class Bridge {
+    private let lifecycleLogger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "ElixirDesktop",
+        category: "BridgeLifecycle"
+    )
+
     var webview: WebViewController?
     var listener: NWListener?
     var recreateWebView: (() -> Void)?
+    var webViewRecoveryFailed: ((String) -> Void)?
+    var webViewRecoverySucceeded: (() -> Void)?
     let home: URL
     var lastURL: URL?
     static public var instance: Bridge?
@@ -35,7 +44,8 @@ class Bridge {
     private var isReinitializing = false
     private var appWasSuspended = false
     private var pendingReconnectOnBridgeAccept = false
-    private var reconnectVerificationToken = UUID()
+    private var recoveryGate = BridgeRecoveryGate()
+    private var listenerGeneration = UUID()
     private var isReconnectAttemptInProgress = false
     private var isForceReconnectInProgress = false
     private var backgroundEnteredAt: Date?
@@ -44,14 +54,25 @@ class Bridge {
     private let longSleepThreshold: TimeInterval = 20
     private let listenerRestartDelay: TimeInterval = 0.1
     private let bridgeAcceptReconnectDelay: TimeInterval = 0.05
+    private let maximumNavigationRetries = 2
+    private let navigationRetryDelay: TimeInterval = 0.5
+    private let navigationTimeout: TimeInterval = 15
 
     func setWebView(view: WebViewController) {
         self.webview = view
+        if let pending = recoveryGate.pendingNavigation {
+            _ = recoveryGate.bindWebView(
+                ObjectIdentifier(view.webview.webview),
+                generation: pending.generation
+            )
+        }
+        lifecycleLogger.info("event=webview_bound")
         loadURL()
     }
 
     func setURL(url: String) {
         lastURL = normalizedURL(URL(string: url))
+        DesktopStartupTimeline.mark(.endpointURLReceived)
         guard !deferURLLoadsUntilWebViewRecreated else {
             print("Bridge: deferring load of \(lastURL?.absoluteString ?? url) until WebView recreation completes")
             return
@@ -61,6 +82,14 @@ class Bridge {
 
     private func currentWebViewURL() -> URL? {
         normalizedURL(webview?.webview.webview.url) ?? lastURL
+    }
+
+    private func currentWebViewID() -> ObjectIdentifier? {
+        webview.map { ObjectIdentifier($0.webview.webview) }
+    }
+
+    func isCurrentWebView(_ candidate: WKWebView) -> Bool {
+        webview?.webview.webview === candidate
     }
 
     private func normalizedURL(_ url: URL?) -> URL? {
@@ -77,8 +106,31 @@ class Bridge {
 
     func loadURL() {
         if let view = self.webview, let url = self.lastURL {
+            lifecycleLogger.info("event=webview_load_requested")
             print("Bridge: loading \(url)")
-            view.loadURL(url: url)
+            let generation = recoveryGate.generation
+            if let navigation = view.loadURL(url: url) {
+                let webView = view.webview.webview
+                let webViewID = ObjectIdentifier(webView)
+                let navigationID = ObjectIdentifier(navigation)
+                _ = recoveryGate.bindNavigation(
+                    navigationID,
+                    generation: generation
+                )
+                if recoveryGate.matchesNavigation(
+                    webViewID: webViewID,
+                    navigationID: navigationID,
+                    generation: generation
+                ) {
+                    scheduleNavigationTimeout(
+                        webView: webView,
+                        navigationID: navigationID,
+                        generation: generation
+                    )
+                }
+            } else if recoveryGate.pendingNavigation?.generation == generation {
+                finishRecoveryFailure("WKWebView did not create a navigation", generation: generation)
+            }
         }
     }
 
@@ -105,13 +157,38 @@ class Bridge {
         let appdir = home.appendingPathComponent("app")
         let info = appdir.appendingPathComponent("releases").appendingPathComponent("start_erl.data")
 
-        if !FileManager.default.fileExists(atPath: info.path) {
-            try unzipApp(dest: appdir)
-        } else if infoDate.description != build {
-            try FileManager.default.removeItem(atPath: appdir.path)
-            try unzipApp(dest: appdir)
-            UserDefaults.standard.set(infoDate.description, forKey: "app_build_date")
+        let extractionDecision = AppArchiveCache.decision(
+            infoFileExists: FileManager.default.fileExists(atPath: info.path),
+            storedBuild: build,
+            currentBuild: infoDate.description
+        )
+
+        switch extractionDecision {
+        case .cacheMiss:
+            DesktopStartupTimeline.mark(.appExtractionCacheMiss)
+        case .versionMismatch:
+            DesktopStartupTimeline.mark(.appExtractionVersionMismatch)
+        case .cacheHit:
+            DesktopStartupTimeline.mark(.appExtractionCacheHit)
         }
+
+        try AppArchiveCache.extractIfNeeded(
+            decision: extractionDecision,
+            currentBuild: infoDate.description,
+            prepareExtraction: {
+                if FileManager.default.fileExists(atPath: appdir.path) {
+                    try FileManager.default.removeItem(atPath: appdir.path)
+                }
+            },
+            unzip: {
+                DesktopStartupTimeline.mark(.appUnzipStarted)
+                try unzipApp(dest: appdir)
+                DesktopStartupTimeline.mark(.appUnzipCompleted)
+            },
+            saveBuild: { buildDate in
+                UserDefaults.standard.set(buildDate, forKey: "app_build_date")
+            }
+        )
 
         let inet_rc = appdir.appendingPathComponent("inetrc")
         setEnv(name: "ERL_INETRC", value: inet_rc.path)
@@ -132,8 +209,22 @@ class Bridge {
         }
         do {
             let l = try NWListener(using: .tcp, on: Bridge.port())
-            l.stateUpdateHandler = self.stateDidChange(to:)
-            l.newConnectionHandler = self.didAccept(nwConnection:)
+            let listenerID = UUID()
+            listenerGeneration = listenerID
+            l.stateUpdateHandler = { [weak self] state in
+                if case .ready = state {
+                    DesktopStartupTimeline.mark(.nwListenerReadyCallback)
+                }
+                DispatchQueue.main.async {
+                    self?.stateDidChange(to: state, listenerGeneration: listenerID)
+                }
+            }
+            l.newConnectionHandler = { [weak self] connection in
+                DispatchQueue.main.async {
+                    self?.didAccept(nwConnection: connection, listenerGeneration: listenerID)
+                }
+            }
+            DesktopStartupTimeline.mark(.nwListenerStartCalled)
             l.start(queue: .global())
             listener = l
         } catch {
@@ -146,6 +237,13 @@ class Bridge {
     /// while iOS has suspended the app's network connections.
     func suspendWebSocket() {
         appWasSuspended = true
+        _ = recoveryGate.invalidate()
+        isReinitializing = false
+        pendingReconnectOnBridgeAccept = false
+        isReconnectAttemptInProgress = false
+        isForceReconnectInProgress = false
+        shouldRecreateWebViewOnBridgeAccept = false
+        deferURLLoadsUntilWebViewRecreated = false
         disconnectWebSocketInWebView()
     }
 
@@ -157,6 +255,7 @@ class Bridge {
                     window.liveSocket.disconnect();
                 }
             }
+            window.__bridgeRecoveryAttempt = null;
         """)
     }
 
@@ -167,10 +266,6 @@ class Bridge {
     ///
     /// The actual bridge reset is deferred to `reinit()` on foreground.
     func suspendForBackground() {
-        appWasSuspended = true
-        isReinitializing = false
-        pendingReconnectOnBridgeAccept = false
-        reconnectVerificationToken = UUID()
         backgroundEnteredAt = Date()
 
         if let currentURL = currentWebViewURL() {
@@ -191,12 +286,18 @@ class Bridge {
         }
         guard !isReinitializing else { return }
 
+        lifecycleLogger.info("event=foreground_reinit")
         print("Bridge: reinit start lastURL=\(String(describing: lastURL)) currentURL=\(String(describing: webview?.webview.webview.url))")
 
         if !appWasSuspended {
             attemptReconnectWithFallback(reason: "active-no-suspend")
             return
         }
+
+        // The app is active now. Keep the background duration before clearing
+        // the suspension flag so the pending bridge accept can start recovery.
+        appWasSuspended = false
+        let generation = recoveryGate.beginAttempt()
 
         let backgroundDuration =
             backgroundEnteredAt.map { Date().timeIntervalSince($0) } ?? 0
@@ -205,7 +306,10 @@ class Bridge {
         backgroundEnteredAt = nil
 
         if shouldRecreateWebViewOnBridgeAccept {
+            lifecycleLogger.info("event=long_background_webview_recreate")
             print("Bridge: long background detected (\(backgroundDuration)s) — escalating to WebView recreation after bridge accept")
+        } else {
+            lifecycleLogger.info("event=short_background_reconnect")
         }
 
         isReinitializing = true
@@ -216,12 +320,14 @@ class Bridge {
         // Wait for the old listener's port to be fully released,
         // then create a new one on the same port.
         DispatchQueue.main.asyncAfter(deadline: .now() + listenerRestartDelay) { [weak self] in
-            self?.setupListener()
+            guard let self = self, self.recoveryGate.accepts(generation), !self.appWasSuspended else { return }
+            self.setupListener()
         }
 
         // If the BEAM-side bridge never reconnects, fall back to a full reload.
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-            guard let self = self, self.isReinitializing else { return }
+            guard let self = self, self.recoveryGate.accepts(generation),
+                  !self.appWasSuspended, self.isReinitializing else { return }
             print("Bridge: reinit timed out, forcing reconnect")
             self.pendingReconnectOnBridgeAccept = false
             self.isReinitializing = false
@@ -230,110 +336,370 @@ class Bridge {
     }
 
     private func attemptReconnectWithFallback(reason: String) {
+        let generation = recoveryGate.beginAttempt()
+        guard let target = webview?.webview.webview else {
+            finishRecoveryFailure("No WebView is available for recovery", generation: generation)
+            return
+        }
         isReconnectAttemptInProgress = true
-        reconnectWebSocket()
-        scheduleReconnectVerification(after: 2.5, reason: reason) { [weak self] in
-            self?.forceReconnect()
+        reconnectWebSocket(generation: generation, expectedWebView: target) { [weak self] in
+            guard let self = self, self.recoveryGate.accepts(generation, webViewID: ObjectIdentifier(target)),
+                  !self.appWasSuspended else { return }
+            self.scheduleReconnectVerification(
+                timeout: 15,
+                reason: reason,
+                generation: generation,
+                webView: target
+            ) { [weak self] in
+                self?.forceReconnect()
+            }
         }
     }
 
     private func scheduleReconnectVerification(
-        after delay: TimeInterval,
+        timeout: TimeInterval,
+        reason: String,
+        generation: UUID,
+        webView: WKWebView,
+        onFailure: @escaping () -> Void
+    ) {
+        let deadline = Date().addingTimeInterval(timeout)
+
+        verifyLiveViewConnection(
+            generation: generation,
+            webView: webView,
+            deadline: deadline,
+            reason: reason,
+            onFailure: onFailure
+        )
+    }
+
+    private func verifyLiveViewConnection(
+        generation: UUID,
+        webView target: WKWebView,
+        deadline: Date,
         reason: String,
         onFailure: @escaping () -> Void
     ) {
-        let token = UUID()
-        reconnectVerificationToken = token
+        let webViewID = ObjectIdentifier(target)
+        guard recoveryGate.accepts(generation, webViewID: webViewID), !appWasSuspended,
+              isCurrentWebView(target) else { return }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        webview?.evaluateJavaScript("""
+            !!(
+                window.liveSocket &&
+                window.__bridgeRecoveryVerified === true &&
+                window.liveSocket.main &&
+                typeof window.liveSocket.main.isConnected === 'function' &&
+                window.liveSocket.main.isConnected()
+            )
+        """) { [weak self] result, error in
             guard let self = self else { return }
-            guard self.reconnectVerificationToken == token else { return }
-            guard !self.appWasSuspended else { return }
+            guard self.recoveryGate.accepts(generation, webViewID: webViewID),
+                  !self.appWasSuspended, self.isCurrentWebView(target) else { return }
 
-            self.webview?.evaluateJavaScript("""
-                !!(
-                    window.liveSocket &&
-                    typeof window.liveSocket.isConnected === 'function' &&
-                    window.liveSocket.isConnected()
-                )
-            """) { result, error in
-                guard self.reconnectVerificationToken == token else { return }
-                guard !self.appWasSuspended else { return }
-
-                if let connected = result as? Bool, connected, error == nil {
-                    self.isReconnectAttemptInProgress = false
-                    self.isForceReconnectInProgress = false
-                    print("Bridge: reconnect verification succeeded (\(reason))")
-                    return
+            if let connected = result as? Bool, connected, error == nil {
+                self.isReconnectAttemptInProgress = false
+                self.isForceReconnectInProgress = false
+                DesktopStartupTimeline.mark(.liveviewChannelJoined)
+                print("Bridge: LiveView channel joined (\(reason))")
+                DispatchQueue.main.async { [weak self] in
+                    self?.webViewRecoverySucceeded?()
                 }
+                return
+            }
 
-                if let error = error {
-                    print("Bridge: reconnect verification JS failed (\(reason)): \(error.localizedDescription)")
-                } else {
-                    print("Bridge: reconnect verification failed (\(reason)), forcing reconnect")
-                }
-
-                self.reconnectVerificationToken = UUID()
+            guard Date() < deadline else {
+                self.lifecycleLogger.error("event=liveview_reconnect_timeout")
+                print("Bridge: LiveView channel did not join (\(reason)); forcing reconnect")
                 self.isReconnectAttemptInProgress = false
                 self.isForceReconnectInProgress = false
                 onFailure()
+                return
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.verifyLiveViewConnection(
+                    generation: generation,
+                    webView: target,
+                    deadline: deadline,
+                    reason: reason,
+                    onFailure: onFailure
+                )
             }
         }
+    }
+
+    /// Wait for WebView recreation or reload to finish before starting recovery.
+    func webViewDidFinishNavigation(webView target: WKWebView, navigation: WKNavigation?) {
+        let webViewID = ObjectIdentifier(target)
+        let navigationID = navigation.map(ObjectIdentifier.init)
+        guard isCurrentWebView(target),
+              let reason = recoveryGate.consumeFinishedNavigation(
+                webViewID: webViewID,
+                navigationID: navigationID,
+                generation: recoveryGate.generation
+              ) else { return }
+
+        let generation = recoveryGate.generation
+        isReconnectAttemptInProgress = true
+
+        reconnectWebSocket(generation: generation, expectedWebView: target) { [weak self] in
+            guard let self = self, self.recoveryGate.accepts(generation, webViewID: webViewID),
+                  !self.appWasSuspended else { return }
+            self.scheduleReconnectVerification(
+                timeout: 15,
+                reason: reason,
+                generation: generation,
+                webView: target
+            ) { [weak self] in
+                self?.forceReconnect()
+            }
+        }
+    }
+
+    func webViewDidFailNavigation(webView target: WKWebView, navigation: WKNavigation?, error _: Error) {
+        guard let navigation = navigation, isCurrentWebView(target), !appWasSuspended else { return }
+        let generation = recoveryGate.generation
+        retryRecoveryNavigation(
+            webView: target,
+            navigationID: ObjectIdentifier(navigation),
+            generation: generation
+        )
+    }
+
+    private func scheduleNavigationTimeout(
+        webView target: WKWebView,
+        navigationID: ObjectIdentifier,
+        generation: UUID
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + navigationTimeout) { [weak self] in
+            guard let self = self, self.isCurrentWebView(target), !self.appWasSuspended,
+                  self.recoveryGate.matchesNavigation(
+                    webViewID: ObjectIdentifier(target),
+                    navigationID: navigationID,
+                    generation: generation
+                  ) else { return }
+
+            self.lifecycleLogger.error("event=webview_recovery_navigation_timeout")
+            self.retryRecoveryNavigation(
+                webView: target,
+                navigationID: navigationID,
+                generation: generation
+            )
+        }
+    }
+
+    private func retryRecoveryNavigation(
+        webView target: WKWebView,
+        navigationID: ObjectIdentifier,
+        generation: UUID
+    ) {
+        let webViewID = ObjectIdentifier(target)
+        guard recoveryGate.matchesNavigation(
+            webViewID: webViewID,
+            navigationID: navigationID,
+            generation: generation
+        ) else { return }
+
+        guard let retry = recoveryGate.prepareNavigationRetry(
+            webViewID: webViewID,
+            navigationID: navigationID,
+            generation: generation,
+            maximumRetries: maximumNavigationRetries
+        ) else {
+            finishRecoveryFailure("WebView navigation failed after bounded retries", generation: generation)
+            return
+        }
+
+        lifecycleLogger.warning("event=webview_recovery_navigation_retry attempt=\(retry, privacy: .public)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + navigationRetryDelay) { [weak self] in
+            guard let self = self,
+                  self.recoveryGate.accepts(generation, webViewID: webViewID),
+                  !self.appWasSuspended, self.isCurrentWebView(target),
+                  let pending = self.recoveryGate.pendingNavigation,
+                  pending.generation == generation,
+                  pending.webViewID == webViewID,
+                  pending.navigationID == nil,
+                  pending.failureCount == retry else { return }
+
+            self.loadURL()
+
+            if self.recoveryGate.pendingNavigation?.navigationID == nil {
+                self.finishRecoveryFailure("WebView retry could not start navigation", generation: generation)
+            }
+        }
+    }
+
+    private func waitForEndpointReady(
+        at url: URL,
+        generation: UUID,
+        webViewID: ObjectIdentifier,
+        deadline: Date,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard recoveryGate.accepts(generation, webViewID: webViewID), !appWasSuspended,
+              currentWebViewID() == webViewID else { return }
+
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 1.0
+        )
+        request.httpMethod = "HEAD"
+
+        URLSession.shared.dataTask(with: request) { [weak self] _, response, _ in
+            let isReady = (response as? HTTPURLResponse).map { (200..<400).contains($0.statusCode) } ?? false
+
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard self.recoveryGate.accepts(generation, webViewID: webViewID),
+                      !self.appWasSuspended, self.currentWebViewID() == webViewID else { return }
+
+                if isReady {
+                    DesktopStartupTimeline.mark(.httpEndpointReady)
+                    completion(true)
+                } else if Date() >= deadline {
+                    self.lifecycleLogger.error("event=http_endpoint_readiness_timeout")
+                    completion(false)
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        self?.waitForEndpointReady(
+                            at: url,
+                            generation: generation,
+                            webViewID: webViewID,
+                            deadline: deadline,
+                            completion: completion
+                        )
+                    }
+                }
+            }
+        }.resume()
+    }
+
+    private func finishRecoveryFailure(_ message: String, generation: UUID) {
+        guard recoveryGate.accepts(generation) else { return }
+        recoveryGate.clearNavigation(generation: generation)
+        isReconnectAttemptInProgress = false
+        isForceReconnectInProgress = false
+        isReinitializing = false
+        lifecycleLogger.error("event=webview_recovery_failed")
+        print("Bridge: recovery failed: \(message)")
+
+        let notificationGeneration = recoveryGate.invalidate()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  self.recoveryGate.accepts(notificationGeneration), !self.appWasSuspended else { return }
+            self.webViewRecoveryFailed?(message)
+        }
+    }
+
+    private func queueWebViewRecreation(reason: String, generation: UUID) {
+        guard let recreateWebView = recreateWebView else {
+            finishRecoveryFailure("WebView recreation is unavailable", generation: generation)
+            return
+        }
+
+        guard recoveryGate.queueNavigation(reason: reason, generation: generation) else { return }
+        recreateWebView()
     }
 
     /// Inject JavaScript to reconnect the LiveView WebSocket.
     /// Polls the Phoenix HTTP server until it's ready, then triggers
     /// the LiveSocket connect to avoid "reconnect" / "something went wrong" flashes.
-    private func reconnectWebSocket() {
-        guard let url = currentWebViewURL() else { return }
+    private func reconnectWebSocket(
+        generation: UUID,
+        expectedWebView: WKWebView,
+        onInjected: @escaping () -> Void
+    ) {
+        let webViewID = ObjectIdentifier(expectedWebView)
+        guard recoveryGate.accepts(generation, webViewID: webViewID), !appWasSuspended,
+              isCurrentWebView(expectedWebView), let url = currentWebViewURL(),
+              let controller = webview else { return }
+
         appWasSuspended = false
         print("Bridge: reconnecting via \(url)")
-        webview?.evaluateJavaScript("""
+        let jsGeneration = generation.uuidString
+        controller.evaluateJavaScript("""
+            var attemptToken = '\(jsGeneration)';
+            window.__bridgeRecoveryAttempt = attemptToken;
             window.__bridgeSuspended = false;
+            window.__bridgeRecoveryVerified = false;
             (function reconnectLiveView() {
                 var attempt = 0;
-                var maxAttempts = 20;
-                var requestTimeoutMs = 800;
-                var retryDelayMs = 100;
+                var maxAttempts = 60;
+                var requestTimeoutMs = 1000;
+                var retryDelayMs = 250;
+                var recoveryDeadline = Date.now() + 15000;
+                var didNotifyTimeout = false;
+
+                function isCurrentAttempt() {
+                    return !window.__bridgeSuspended &&
+                        window.__bridgeRecoveryAttempt === attemptToken;
+                }
+
+                function notifyTimeout() {
+                    if (isCurrentAttempt() && !didNotifyTimeout && window.webkit && window.webkit.messageHandlers.forceReconnect) {
+                        didNotifyTimeout = true;
+                        window.webkit.messageHandlers.forceReconnect.postMessage({generation: attemptToken});
+                    }
+                }
 
                 function scheduleRetry() {
+                    if (!isCurrentAttempt()) return;
                     attempt += 1;
-                    if (attempt >= maxAttempts) {
-                        if (window.webkit && window.webkit.messageHandlers.forceReconnect) {
-                            window.webkit.messageHandlers.forceReconnect.postMessage("reconnect-timeout");
-                        }
+                    if (attempt >= maxAttempts || Date.now() >= recoveryDeadline) {
+                        notifyTimeout();
                         return;
                     }
 
                     setTimeout(checkServer, retryDelayMs);
                 }
 
-                function isLiveSocketConnected() {
+                function isLiveViewConnected() {
                     return !!(
                         window.liveSocket &&
-                        typeof window.liveSocket.isConnected === 'function' &&
-                        window.liveSocket.isConnected()
+                        window.liveSocket.main &&
+                        typeof window.liveSocket.main.isConnected === 'function' &&
+                        window.liveSocket.main.isConnected()
                     );
                 }
 
-                function connectLiveSocket() {
-                    if (!window.liveSocket) {
-                        scheduleRetry();
+                function waitForLiveViewJoin() {
+                    if (!isCurrentAttempt()) return;
+                    if (isLiveViewConnected()) {
+                        window.__bridgeRecoveryVerified = true;
                         return;
                     }
 
-                    window.liveSocket.disconnect();
-                    window.liveSocket.connect();
+                    if (Date.now() >= recoveryDeadline) {
+                        notifyTimeout();
+                        return;
+                    }
 
-                    setTimeout(function() {
-                        if (!isLiveSocketConnected()) {
-                            scheduleRetry();
-                        }
-                    }, 250);
+                    setTimeout(waitForLiveViewJoin, retryDelayMs);
+                }
+
+                function connectLiveView() {
+                    if (!isCurrentAttempt()) return;
+                    // Finish tearing down any old transport first. connect() can be a no-op while
+                    // Phoenix still has the closing connection assigned to the socket.
+                    window.liveSocket.disconnect(function() {
+                        if (!isCurrentAttempt()) return;
+                        window.liveSocket.connect();
+                        waitForLiveViewJoin();
+                    });
                 }
 
                 function checkServer() {
-                    if (isLiveSocketConnected()) {
+                    if (!isCurrentAttempt()) return;
+                    if (Date.now() >= recoveryDeadline) {
+                        notifyTimeout();
+                        return;
+                    }
+
+                    if (!window.liveSocket) {
+                        scheduleRetry();
                         return;
                     }
 
@@ -347,31 +713,66 @@ class Bridge {
                         cache: 'no-store',
                         signal: controller.signal
                     })
-                        .then(function() {
+                        .then(function(response) {
                             clearTimeout(timer);
-                            connectLiveSocket();
+                            if (!isCurrentAttempt()) return;
+                            if (!response.ok) {
+                                scheduleRetry();
+                                return;
+                            }
+
+                            connectLiveView();
                         })
                         .catch(function() {
                             clearTimeout(timer);
+                            if (!isCurrentAttempt()) return;
                             scheduleRetry();
                         });
                 }
 
                 checkServer();
             })();
-        """)
+        """) { [weak self] _, error in
+            guard let self = self,
+                  self.recoveryGate.accepts(generation, webViewID: webViewID),
+                  !self.appWasSuspended, self.isCurrentWebView(expectedWebView) else { return }
+            if let error = error {
+                print("Bridge: reconnect script injection failed: \(error.localizedDescription)")
+                self.lifecycleLogger.error("event=liveview_reconnect_script_error")
+            }
+            onInjected()
+        }
     }
 
     /// Force-reset all connections and reload the page.
     /// Called from JavaScript via the `forceReconnect` message handler
     /// when the WebView detects an unrecoverable connection issue.
     func forceReconnect() {
+        guard !appWasSuspended else { return }
         guard !isForceReconnectInProgress else {
             print("Bridge: forceReconnect skipped — already in progress")
             return
         }
+        let generation = recoveryGate.beginAttempt()
+        forceReconnect(generation: generation)
+    }
+
+    func forceReconnect(generationID: String, sourceWebView: WKWebView?) {
+        guard let sourceWebView = sourceWebView,
+              UUID(uuidString: generationID) == recoveryGate.generation,
+              isCurrentWebView(sourceWebView), !appWasSuspended else { return }
+        forceReconnect()
+    }
+
+    private func forceReconnect(generation: UUID) {
+        guard recoveryGate.accepts(generation), !appWasSuspended else { return }
+        guard !isForceReconnectInProgress else {
+            print("Bridge: forceReconnect skipped — already in progress")
+            return
+        }
+
         print("Bridge: forceReconnect — tearing down all connections")
-        reconnectVerificationToken = UUID()
+        lifecycleLogger.warning("event=force_reconnect_started")
         isReconnectAttemptInProgress = false
         isReinitializing = false
         isForceReconnectInProgress = true
@@ -394,17 +795,44 @@ class Bridge {
 
         // Wait for the old listener's port to be fully released
         DispatchQueue.main.asyncAfter(deadline: .now() + listenerRestartDelay) { [weak self] in
-            self?.setupListener()
+            guard let self = self, self.recoveryGate.accepts(generation), !self.appWasSuspended else { return }
+            self.setupListener()
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let self = self else { return }
-                self.loadURL()
-                self.scheduleReconnectVerification(after: 3.0, reason: "force-reconnect") { [weak self] in
+                guard let self = self, self.recoveryGate.accepts(generation),
+                      !self.appWasSuspended else { return }
+                guard let url = self.lastURL else {
+                    self.lifecycleLogger.error("event=http_endpoint_readiness_timeout")
+                    self.finishRecoveryFailure("No endpoint URL is available", generation: generation)
+                    return
+                }
+
+                guard let webViewID = self.currentWebViewID() else {
+                    self.finishRecoveryFailure("No WebView is available", generation: generation)
+                    return
+                }
+
+                self.waitForEndpointReady(
+                    at: url,
+                    generation: generation,
+                    webViewID: webViewID,
+                    deadline: Date().addingTimeInterval(15)
+                ) { [weak self] isReady in
                     guard let self = self else { return }
-                    self.isForceReconnectInProgress = false
-                    print("Bridge: forceReconnect fallback — recreating WebView")
-                    self.reconnectVerificationToken = UUID()
-                    self.recreateWebView?()
+                    guard self.recoveryGate.accepts(generation, webViewID: webViewID),
+                          !self.appWasSuspended else { return }
+
+                    guard isReady else {
+                        self.queueWebViewRecreation(reason: "force-reconnect", generation: generation)
+                        return
+                    }
+
+                    guard self.recoveryGate.queueNavigation(
+                        reason: "force-reconnect",
+                        generation: generation,
+                        expectedWebViewID: webViewID
+                    ) else { return }
+                    self.loadURL()
                 }
             }
         }
@@ -472,12 +900,14 @@ class Bridge {
         try FileManager.default.unzipItem(at: try zipFile(), to: dest)
     }
 
-    func stateDidChange(to newState: NWListener.State) {
+    func stateDidChange(to newState: NWListener.State, listenerGeneration candidate: UUID) {
+        guard listenerGeneration == candidate, listener != nil else { return }
         switch newState {
         case .ready:
             if erlangStarted { break }
             erlangStarted = true
-            print("Bridge: server ready, starting Erlang")
+            DesktopStartupTimeline.mark(.listenerReadyMainHandler)
+            print("Bridge: listener ready, starting Erlang")
 
             guard let portValue = listener?.port?.rawValue else {
                 print("Bridge: ERROR — listener port is nil, cannot start Erlang")
@@ -493,8 +923,19 @@ class Bridge {
             let urls = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
             let logdir = urls[0].path
             let appdir = home.appendingPathComponent("app")
+            DesktopStartupTimeline.mark(.beamStartRequested)
             let ret = start_erlang(appdir.path, logdir)
             let result = ret.map { String(cString: $0) } ?? "nil"
+
+            if result.hasPrefix("runtime_config_loaded:") {
+                let keys = String(result.dropFirst("runtime_config_loaded:".count))
+                lifecycleLogger.info("event=runtime_config_loaded config_keys=\(keys, privacy: .public)")
+            } else if result.hasPrefix("runtime_config_error:") {
+                lifecycleLogger.error("event=runtime_config_rejected")
+                print("Bridge: runtime configuration rejected: " + result)
+            }
+
+            lifecycleLogger.info("event=beam_start_returned")
             print("Bridge: erlang start returned: " + result)
 
         case .failed(let error):
@@ -506,7 +947,12 @@ class Bridge {
         }
     }
 
-    private func didAccept(nwConnection: NWConnection) {
+    private func didAccept(nwConnection: NWConnection, listenerGeneration candidate: UUID) {
+        guard listenerGeneration == candidate, listener != nil, !appWasSuspended else {
+            nwConnection.cancel()
+            return
+        }
+
         let connection = ServerConnection(nwConnection: nwConnection, bridge: self)
         connectionsQueue.sync {
             self.connectionsByID[connection.id] = connection
@@ -521,23 +967,53 @@ class Bridge {
         var message = withUnsafeBytes(of: size) { Data($0) }
         message.append(payload)
         connection.send(data: message)
+        if pendingReconnectOnBridgeAccept {
+            lifecycleLogger.info("event=bridge_connection_accepted")
+        }
 
         if pendingReconnectOnBridgeAccept {
             pendingReconnectOnBridgeAccept = false
+            let generation = recoveryGate.generation
             DispatchQueue.main.asyncAfter(deadline: .now() + bridgeAcceptReconnectDelay) { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.listenerGeneration == candidate,
+                      self.recoveryGate.accepts(generation), !self.appWasSuspended else { return }
                 self.isReinitializing = false
                 if self.shouldRecreateWebViewOnBridgeAccept {
                     self.shouldRecreateWebViewOnBridgeAccept = false
+                    self.appWasSuspended = false
                     self.isReconnectAttemptInProgress = true
                     self.isForceReconnectInProgress = false
                     self.deferURLLoadsUntilWebViewRecreated = false
                     self.disconnectWebSocketInWebView()
-                    print("Bridge: long-sleep recovery — recreating WebView after bridge accept")
-                    self.reconnectVerificationToken = UUID()
-                    self.recreateWebView?()
-                    self.scheduleReconnectVerification(after: 3.0, reason: "bridge-accept-long-sleep") { [weak self] in
-                        self?.forceReconnect()
+                    guard let url = self.currentWebViewURL() else {
+                        self.finishRecoveryFailure("No URL is available after bridge accept", generation: generation)
+                        return
+                    }
+
+                    guard let webViewID = self.currentWebViewID() else {
+                        self.finishRecoveryFailure("No WebView is available after bridge accept", generation: generation)
+                        return
+                    }
+
+                    print("Bridge: long-sleep recovery — waiting for HTTP endpoint before recreating WebView")
+                    self.waitForEndpointReady(
+                        at: url,
+                        generation: generation,
+                        webViewID: webViewID,
+                        deadline: Date().addingTimeInterval(15)
+                    ) { [weak self] isReady in
+                        guard let self = self else { return }
+                        guard self.listenerGeneration == candidate,
+                              self.recoveryGate.accepts(generation, webViewID: webViewID),
+                              !self.appWasSuspended else { return }
+
+                        guard isReady else {
+                            self.finishRecoveryFailure("HTTP endpoint did not become ready", generation: generation)
+                            return
+                        }
+
+                        self.lifecycleLogger.info("event=long_background_http_ready")
+                        self.queueWebViewRecreation(reason: "bridge-accept-long-sleep", generation: generation)
                     }
                 } else {
                     self.attemptReconnectWithFallback(reason: "bridge-accept")
@@ -553,6 +1029,7 @@ class Bridge {
     }
 
     private func stopListener() {
+        listenerGeneration = UUID()
         if let l = listener {
             l.stateUpdateHandler = nil
             l.newConnectionHandler = nil

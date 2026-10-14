@@ -10,6 +10,11 @@ struct TemplateApp: App {
     @Environment(\.scenePhase) var scenePhase
     
     var content = ContentView()
+
+    init() {
+        DesktopStartupTimeline.mark(.nativeAppEntry)
+    }
+
     var body: some Scene {
         WindowGroup {
             self.content

@@ -31,11 +31,18 @@ struct WebViewController: UIViewRepresentable {
         }
     }
     
-    func loadURL(url: URL) {
+    func loadURL(url: URL) -> WKNavigation? {
         webview.webview.load(URLRequest(url: url))
     }
 
     func evaluateJavaScript(_ script: String) {
         webview.evaluateJavaScript(script)
+    }
+
+    func evaluateJavaScript(
+        _ script: String,
+        completionHandler: @escaping (Any?, Error?) -> Void
+    ) {
+        webview.webview.evaluateJavaScript(script, completionHandler: completionHandler)
     }
 }
