@@ -12,18 +12,21 @@ defmodule DesktopSetup.MixProject do
       elixir: "~> 1.16",
       package: package(),
       elixirc_paths: elixirc_paths(Mix.env()),
+      test_ignore_filters: [&String.starts_with?(&1, "test/support/")],
       compilers: Mix.compilers(),
       start_permanent: Mix.env() == :prod,
       deps: deps()
     ]
   end
 
+  defp elixirc_paths(env) when env in [:dev, :test], do: ["lib", "dev"]
   defp elixirc_paths(_), do: ["lib"]
 
   # Run "mix help compile.app" to learn about applications.
   def application do
     [
-      extra_applications: [:logger]
+      extra_applications:
+        [:logger] ++ if(Mix.env() in [:dev, :test], do: [:public_key, :ssl], else: [])
     ]
   end
 
