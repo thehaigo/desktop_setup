@@ -15,13 +15,35 @@ defmodule Mix.Tasks.Desktop.Migrations.Convert do
 
     File.mkdir_p!(migrations_lib)
 
-    @migrations_priv
-    |> Path.join("*.exs")
-    |> Path.wildcard()
-    |> Enum.each(&convert(&1, config))
+    migration_files =
+      @migrations_priv
+      |> Path.join("*.exs")
+      |> Path.wildcard()
 
-    System.cmd("mix", ["format", "lib/#{app_name}/migrations/*"])
+    Enum.each(migration_files, &convert(&1, config))
+
+    format_converted_migrations!(migrations_lib)
     Mix.shell().info("Done!")
+  end
+
+  defp format_converted_migrations!(migrations_lib) do
+    files = Path.wildcard(Path.join(migrations_lib, "*.ex"))
+
+    case files do
+      [] ->
+        Mix.shell().info("No converted migrations to format; skipping.")
+
+      files ->
+        case System.cmd("mix", ["format" | files], stderr_to_stdout: true) do
+          {_output, 0} ->
+            :ok
+
+          {output, status} ->
+            Mix.raise(
+              "Could not format converted migrations (exit #{status}):\n#{String.trim(output)}"
+            )
+        end
+    end
   end
 
   # -----------------------------

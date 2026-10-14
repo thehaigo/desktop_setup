@@ -137,7 +137,11 @@ defmodule Mix.Tasks.Desktop.Doctor do
   end
 
   defp check_erlang do
-    case cmd_output("erl", ["-noshell", "-eval", "io:format(erlang:system_info(otp_release)),halt()."]) do
+    case cmd_output("erl", [
+           "-noshell",
+           "-eval",
+           "io:format(erlang:system_info(otp_release)),halt()."
+         ]) do
       {:error, _} ->
         print_fail("Erlang", "not installed", "mise install erlang@#{@erlang_version}")
         :fail
@@ -146,14 +150,24 @@ defmodule Mix.Tasks.Desktop.Doctor do
         version = String.trim(version)
 
         if version == String.split(@erlang_version, ".") |> hd() do
-          full = cmd_output("erl", ["-noshell", "-eval", "io:format(erlang:system_info(system_version)),halt()."])
-                 |> String.trim()
-                 |> extract_erlang_full_version()
+          full =
+            cmd_output("erl", [
+              "-noshell",
+              "-eval",
+              "io:format(erlang:system_info(system_version)),halt()."
+            ])
+            |> String.trim()
+            |> extract_erlang_full_version()
+
           print_ok("Erlang", full || version)
           :ok
         else
-          print_warn("Erlang", "OTP #{version} installed, but #{@erlang_version} is required",
-            "mise install erlang@#{@erlang_version}")
+          print_warn(
+            "Erlang",
+            "OTP #{version} installed, but #{@erlang_version} is required",
+            "mise install erlang@#{@erlang_version}"
+          )
+
           :warn
         end
     end
@@ -188,7 +202,12 @@ defmodule Mix.Tasks.Desktop.Doctor do
           print_ok("Elixir", version)
           :ok
         else
-          print_fail("Elixir", "could not detect version", "mise install elixir@#{@elixir_version}")
+          print_fail(
+            "Elixir",
+            "could not detect version",
+            "mise install elixir@#{@elixir_version}"
+          )
+
           :fail
         end
     end
@@ -262,8 +281,12 @@ defmodule Mix.Tasks.Desktop.Doctor do
   defp check_homebrew do
     case System.find_executable("brew") do
       nil ->
-        print_fail("Homebrew", "not installed",
-          ~s|/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"|)
+        print_fail(
+          "Homebrew",
+          "not installed",
+          ~s|/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"|
+        )
+
         :fail
 
       _path ->
@@ -301,8 +324,12 @@ defmodule Mix.Tasks.Desktop.Doctor do
         end
 
       _ ->
-        print_fail("Xcode", "not installed",
-          "Install Xcode from the App Store, then run: xcode-select --install")
+        print_fail(
+          "Xcode",
+          "not installed",
+          "Install Xcode from the App Store, then run: xcode-select --install"
+        )
+
         :fail
     end
   end
@@ -349,10 +376,11 @@ defmodule Mix.Tasks.Desktop.Doctor do
   defp check_jdk do
     case System.find_executable("java") do
       nil ->
-        hint = case detect_platform() do
-          :macos -> "brew install openjdk@17"
-          _ -> "sudo apt install openjdk-17-jdk  # or equivalent for your distro"
-        end
+        hint =
+          case detect_platform() do
+            :macos -> "brew install openjdk@17"
+            _ -> "sudo apt install openjdk-17-jdk  # or equivalent for your distro"
+          end
 
         print_fail("JDK 17", "not installed", hint)
         :fail
@@ -369,7 +397,12 @@ defmodule Mix.Tasks.Desktop.Doctor do
 
         cond do
           major_version == nil ->
-            print_warn("JDK", "installed but could not detect version", "Ensure JDK 17+ is installed")
+            print_warn(
+              "JDK",
+              "installed but could not detect version",
+              "Ensure JDK 17+ is installed"
+            )
+
             :warn
 
           major_version >= 17 ->
@@ -378,10 +411,11 @@ defmodule Mix.Tasks.Desktop.Doctor do
             :ok
 
           true ->
-            hint = case detect_platform() do
-              :macos -> "brew install openjdk@17"
-              _ -> "sudo apt install openjdk-17-jdk"
-            end
+            hint =
+              case detect_platform() do
+                :macos -> "brew install openjdk@17"
+                _ -> "sudo apt install openjdk-17-jdk"
+              end
 
             print_warn("JDK", "version #{major_version} found, but 17+ is required", hint)
             :warn
@@ -394,8 +428,12 @@ defmodule Mix.Tasks.Desktop.Doctor do
 
     case sdk_path do
       nil ->
-        print_fail("Android SDK", "not found",
-          "Install Android Studio: https://developer.android.com/studio")
+        print_fail(
+          "Android SDK",
+          "not found",
+          "Install Android Studio: https://developer.android.com/studio"
+        )
+
         :fail
 
       path ->
@@ -409,8 +447,12 @@ defmodule Mix.Tasks.Desktop.Doctor do
 
     case sdk_path do
       nil ->
-        print_fail("Android NDK", "Android SDK not found",
-          "Install Android Studio first, then: SDK Manager -> SDK Tools -> NDK")
+        print_fail(
+          "Android NDK",
+          "Android SDK not found",
+          "Install Android Studio first, then: SDK Manager -> SDK Tools -> NDK"
+        )
+
         :fail
 
       path ->
@@ -421,8 +463,12 @@ defmodule Mix.Tasks.Desktop.Doctor do
           print_ok("Android NDK", versions)
           :ok
         else
-          print_fail("Android NDK", "not installed",
-            "Android Studio -> SDK Manager -> SDK Tools -> NDK (Side by side)")
+          print_fail(
+            "Android NDK",
+            "not installed",
+            "Android Studio -> SDK Manager -> SDK Tools -> NDK (Side by side)"
+          )
+
           :fail
         end
     end
@@ -433,8 +479,12 @@ defmodule Mix.Tasks.Desktop.Doctor do
 
     case sdk_path do
       nil ->
-        print_fail("CMake", "Android SDK not found",
-          "Install Android Studio first, then: SDK Manager -> SDK Tools -> CMake")
+        print_fail(
+          "CMake",
+          "Android SDK not found",
+          "Install Android Studio first, then: SDK Manager -> SDK Tools -> CMake"
+        )
+
         :fail
 
       path ->
@@ -447,13 +497,19 @@ defmodule Mix.Tasks.Desktop.Doctor do
             :ok
 
           System.find_executable("cmake") != nil ->
-            version = cmd_output("cmake", ["--version"]) |> String.trim() |> String.split("\n") |> hd()
+            version =
+              cmd_output("cmake", ["--version"]) |> String.trim() |> String.split("\n") |> hd()
+
             print_ok("CMake (system)", version)
             :ok
 
           true ->
-            print_fail("CMake", "not installed",
-              "Android Studio -> SDK Manager -> SDK Tools -> CMake")
+            print_fail(
+              "CMake",
+              "not installed",
+              "Android Studio -> SDK Manager -> SDK Tools -> CMake"
+            )
+
             :fail
         end
     end
@@ -473,7 +529,6 @@ defmodule Mix.Tasks.Desktop.Doctor do
 
     Enum.find(candidates, &File.exists?/1)
   end
-
 
   defp cmd_output(cmd, args) do
     case System.find_executable(cmd) do
