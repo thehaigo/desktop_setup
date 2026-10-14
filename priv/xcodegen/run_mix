@@ -2,17 +2,53 @@
 set -euo pipefail
 
 # Setting up the PATH environment
-[ -s /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"
-[ -s /usr/local/bin/brew ] && eval "$(/usr/local/bin/brew shellenv)"
+if ! command -v brew >/dev/null 2>&1; then
+  [ -s /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"
+  [ -s /usr/local/bin/brew ] && eval "$(/usr/local/bin/brew shellenv)"
+fi
 
 # This loads nvm (for users managing Node.js via nvm)
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
 
-# This loads mise (.tool-versions specifies erlang/elixir versions)
-eval "$(mise activate bash)"
-
 BASE="$(pwd)"
+APP_FILE="$BASE/TemplateApp/app.zip"
+APP_ARCHIVE_DIR="$(dirname "$APP_FILE")"
+BUILD_ROOT=""
+STAGE_ROOT=""
+APP_ARCHIVE_STAGE=""
+
+cleanup_owned_stage() {
+  local candidate="$1"
+  local parent="$2"
+  local prefix="$3"
+  local candidate_real
+  local parent_real
+
+  [ -n "$candidate" ] && [ -d "$candidate" ] || return 0
+  candidate_real="$(cd "$candidate" 2>/dev/null && pwd -P)" || return 1
+  parent_real="$(cd "$parent" 2>/dev/null && pwd -P)" || return 1
+
+  case "$candidate_real" in
+    "$parent_real"/"$prefix".*) rm -rf -- "$candidate_real" ;;
+    *) echo "Refusing to remove unexpected staging path: $candidate_real" >&2; return 1 ;;
+  esac
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT
+  cleanup_owned_stage "$APP_ARCHIVE_STAGE" "$APP_ARCHIVE_DIR" ".desktop-app-archive-stage" || status=1
+  cleanup_owned_stage "$STAGE_ROOT" "$BUILD_ROOT" "desktop-release-stage" || status=1
+  exit "$status"
+}
+
+trap cleanup EXIT
+
+# Load the toolchain from this native scaffold once. `mise activate` installs a
+# directory-change hook that can select the host project's versions after `cd`.
+eval "$(mise env -s bash)"
+
 export MIX_ENV=prod
 export MIX_TARGET=ios
 
@@ -25,16 +61,29 @@ if [ ! -d "deps/desktop" ]; then
   mix deps.get
 fi
 
-if [ -f "$BASE/TemplateApp/app.zip" ]; then
-  rm "$BASE/TemplateApp/app.zip"
-fi
-
 if grep -q ":ecto_sqlite3" mix.exs; then
-  mix desktop.migrations.convert
+  # desktop_setup is a dev-only host dependency; keep its Mix task available
+  # while compiling the converted SQLite migrations before the prod release.
+  MIX_ENV=dev mix desktop.migrations.convert || exit $?
 fi
 
-mix release --overwrite
+mix compile
 mix assets.deploy
 
-cd "_build/ios_prod/rel/template_app"
-zip -9r "$BASE/TemplateApp/app.zip" lib/ releases/ --exclude "*.so"
+BUILD_ROOT="$(pwd -P)/_build"
+mkdir -p "$BUILD_ROOT"
+BUILD_ROOT="$(cd "$BUILD_ROOT" && pwd -P)"
+STAGE_ROOT="$(mktemp -d "$BUILD_ROOT/desktop-release-stage.XXXXXX")"
+REL_DIR="$STAGE_ROOT/release"
+mix release --path "$REL_DIR"
+[ -d "$REL_DIR" ] || { echo "Release dir not found: $REL_DIR"; exit 1; }
+
+# Remove only the host-built Turso NIF from the iOS release payload.
+MIX_ENV=dev MIX_TARGET=ios mix desktop.ios.release_assets --release-dir "$REL_DIR"
+
+cd "$REL_DIR"
+APP_ARCHIVE_STAGE="$(mktemp -d "$APP_ARCHIVE_DIR/.desktop-app-archive-stage.XXXXXX")"
+zip -9r "$APP_ARCHIVE_STAGE/app.zip" lib/ releases/ --exclude "*.so"
+[ -s "$APP_ARCHIVE_STAGE/app.zip" ] || { echo "Release archive is empty"; exit 1; }
+unzip -tq "$APP_ARCHIVE_STAGE/app.zip"
+mv -f "$APP_ARCHIVE_STAGE/app.zip" "$APP_FILE"

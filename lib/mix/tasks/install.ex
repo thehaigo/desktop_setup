@@ -1,30 +1,85 @@
 defmodule Mix.Tasks.Desktop.Install do
-  @moduledoc "Installer Mix task for Elixir Desktop: `mix desktop.install`"
+  @moduledoc """
+  Installer Mix task for Elixir Desktop: `mix desktop.install`.
+
+  Database selection can be explicit with `--database sqlite|postgresql|none|turso`.
+  Turso is iOS-only and requires `--turso-ex-path PATH` to an unpublished local TursoEx checkout.
+  If `--os` is supplied with Turso, it must be `ios`.
+  Without `--database`, the existing dependencies are used to infer the adapter.
+  """
   use Mix.Task
 
   @shortdoc "Setup ElixirDesktop app"
   def run(args) do
-    {parsed_args, _, _} =
-      OptionParser.parse(args, strict: [namespace: :string, os: :string, database: :string])
+    {parsed_args, positional, invalid} =
+      OptionParser.parse(args,
+        strict: [
+          namespace: :string,
+          os: :string,
+          database: :string,
+          turso_ex_path: :string,
+          skip_deps: :boolean,
+          skip_format: :boolean,
+          defer_success: :boolean
+        ]
+      )
+
+    if positional != [] or invalid != [] do
+      Mix.raise("Unsupported desktop.install arguments.")
+    end
 
     host_project_config = DesktopSetup.Util.get_host_project_config(parsed_args)
-    database = get_database(host_project_config)
+    database = get_database(host_project_config, parsed_args[:database])
+
+    if database == :turso, do: validate_turso_target_os!(parsed_args[:os])
+
+    if parsed_args[:turso_ex_path] && database != :turso do
+      Mix.raise("--turso-ex-path is only valid with --database turso.")
+    end
+
+    turso_ex_path =
+      if database == :turso do
+        resolve_turso_project!(host_project_config, parsed_args[:turso_ex_path])
+      end
+
+    if database == :turso do
+      preflight_turso_install!(host_project_config)
+    end
 
     update_config_exs_if_needed(host_project_config)
     update_endpoint_ex_if_needed(host_project_config)
     update_application_ex_if_needed(host_project_config, database)
     update_mobile_reconnect_ex_if_needed(host_project_config)
     update_mix_exs_application_if_needed(host_project_config)
-    update_mix_exs_deps_if_needed(host_project_config, database)
+
+    update_mix_exs_deps_if_needed(
+      host_project_config,
+      database,
+      parsed_args[:skip_deps] == true,
+      turso_ex_path
+    )
+
     update_repo_ex_if_needed(host_project_config, database)
     update_prod_ex_if_needed(host_project_config, database)
     update_app_js_if_needed(host_project_config)
     rename_runtime_exs_if_needed(host_project_config)
     clean_build_path(host_project_config)
-    format_config_files()
+    if parsed_args[:skip_format] != true, do: format_config_files()
 
-    IO.puts("\nYour Phoenix app is ready to use ElixirDesktop!\n")
-    IO.puts("\nStart your Desktop app with: \n \n $ iex -S mix\n")
+    if database == :turso do
+      case DesktopSetup.TursoScaffold.write_turso_runtime_profile(
+             host_project_config.current_path
+           ) do
+        :ok -> :ok
+        {:error, reason} -> Mix.raise(reason)
+      end
+    end
+
+    unless parsed_args[:defer_success] do
+      IO.puts("\nYour Phoenix app is ready to use ElixirDesktop!\n")
+      IO.puts("\nStart your Desktop app with: \n \n $ iex -S mix\n")
+    end
+
     :ok
   end
 
@@ -93,7 +148,8 @@ defmodule Mix.Tasks.Desktop.Install do
     end
   end
 
-  defp mobile_reconnect_body(app_namespace) do
+  @doc false
+  def mobile_reconnect_body(app_namespace) do
     """
     defmodule #{app_namespace}.MobileReconnect do
       @moduledoc false
@@ -105,7 +161,7 @@ defmodule Mix.Tasks.Desktop.Install do
       @subscribe_retry_ms 500
       @dedupe_window_ms 1_000
 
-      def start_link(opts \\ []) do
+      def start_link(opts \\\\ []) do
         GenServer.start_link(__MODULE__, opts, name: __MODULE__)
       end
 
@@ -264,10 +320,24 @@ defmodule Mix.Tasks.Desktop.Install do
     end
   end
 
-  defp get_database(%{mix_config_path: path}) do
+  defp get_database(%{}, selected) when is_binary(selected) do
+    case selected do
+      "sqlite" -> :sqlite
+      "postgresql" -> :postgresql
+      "turso" -> :turso
+      "none" -> :no_ecto
+      "no_ecto" -> :no_ecto
+      _ -> Mix.raise("Unsupported --database value. Choose sqlite, postgresql, none, or turso.")
+    end
+  end
+
+  defp get_database(%{mix_config_path: path}, nil) do
     {:ok, config_body} = File.read(path)
 
     cond do
+      String.contains?(config_body, "{:turso_ex,") ->
+        :turso
+
       String.contains?(config_body, ":ecto_sqlite3") ->
         :sqlite
 
@@ -279,55 +349,307 @@ defmodule Mix.Tasks.Desktop.Install do
     end
   end
 
-  defp update_mix_exs_deps_if_needed(%{mix_config_path: path}, database) do
+  defp resolve_turso_project!(
+         %{current_path: root, mix_config_path: mix_path} = config,
+         option_path
+       ) do
+    mix_contents = File.read!(mix_path)
+
+    source_path =
+      case DesktopSetup.TursoScaffold.resolve_source_path(option_path, root, mix_contents) do
+        {:ok, path} -> path
+        {:error, reason} -> Mix.raise(reason)
+      end
+
+    unless File.regular?(config.repo_path) do
+      Mix.raise("Turso requires an existing Ecto Repo at #{config.repo_path}.")
+    end
+
+    repo_contents = File.read!(config.repo_path)
+
+    case DesktopSetup.TursoScaffold.configure_repo(
+           repo_contents,
+           config.app_name,
+           config.app_namespace
+         ) do
+      {:ok, _updated} -> :ok
+      {:error, reason} -> Mix.raise(reason)
+    end
+
+    case DesktopSetup.TursoScaffold.ensure_dependencies(mix_contents, root, source_path) do
+      {:ok, _updated} -> source_path
+      {:error, reason} -> Mix.raise(reason)
+    end
+  end
+
+  defp validate_turso_target_os!(nil), do: :ok
+  defp validate_turso_target_os!("ios"), do: :ok
+
+  defp validate_turso_target_os!(_os) do
+    Mix.raise(
+      "Turso currently supports the iOS runtime only. Pass --os ios; Android packaging is unsupported."
+    )
+  end
+
+  defp preflight_turso_install!(config) do
+    case DesktopSetup.TursoScaffold.validate_turso_runtime_profile_transition(config.current_path) do
+      :ok -> :ok
+      {:error, reason} -> Mix.raise(reason)
+    end
+
+    application_body = File.read!(config.application_path)
+
+    case resolve_turso_application_update(application_body, config) do
+      {:ok, _action, _updated_body} -> :ok
+      {:error, reason} -> Mix.raise(reason)
+    end
+  end
+
+  @doc false
+  def resolve_turso_application_update(current_body, config)
+      when is_binary(current_body) and is_map(config) do
+    include_finch = finch_dependency?(config.mix_config_path)
+
+    target_body =
+      application_body(
+        config.app_name,
+        config.app_namespace,
+        config.app_config_path,
+        :turso,
+        include_finch,
+        config.current_path
+      )
+
+    current_normalized = normalize_application_source(current_body)
+
+    generated_variants =
+      Enum.map([true, false], fn include_finch_variant ->
+        sqlite_body =
+          application_body(
+            config.app_name,
+            config.app_namespace,
+            config.app_config_path,
+            :sqlite,
+            include_finch_variant,
+            config.current_path
+          )
+
+        turso_body =
+          application_body(
+            config.app_name,
+            config.app_namespace,
+            config.app_config_path,
+            :turso,
+            include_finch_variant,
+            config.current_path
+          )
+
+        {normalize_application_source(sqlite_body), normalize_application_source(turso_body),
+         turso_body}
+      end)
+
+    cond do
+      turso_target =
+          Enum.find(generated_variants, fn {_sqlite, turso, _target} ->
+            current_normalized == turso
+          end) ->
+        {:ok, :unchanged, elem(turso_target, 2)}
+
+      sqlite_target =
+          Enum.find(generated_variants, fn {sqlite, _turso, _target} ->
+            current_normalized == sqlite
+          end) ->
+        {:ok, :updated_sqlite_scaffold, elem(sqlite_target, 2)}
+
+      current_normalized ==
+          normalize_application_source(phoenix_context_body(config.app_namespace)) ->
+        {:ok, :fresh_phoenix_project, target_body}
+
+      current_normalized ==
+          normalize_application_source(fresh_test_application_body(config.app_namespace)) ->
+        {:ok, :fresh_phoenix_project, target_body}
+
+      true ->
+        {:error,
+         "Refusing to switch this app to Turso because #{config.app_name}.ex is not an unchanged generated Phoenix, SQLite desktop_setup, or Turso desktop_setup module. No files were changed. Review and merge custom application code manually, then rerun mix desktop.install. This installer never copies, migrates, or deletes existing database files."}
+    end
+  end
+
+  defp normalize_application_source(source) do
+    source
+    |> Code.format_string!()
+    |> IO.iodata_to_binary()
+  rescue
+    _ -> :invalid_application_source
+  end
+
+  defp phoenix_context_body(app_namespace) do
+    """
+    defmodule #{app_namespace} do
+      @moduledoc \"\"\"
+      #{app_namespace} keeps the contexts that define your domain
+      and business logic.
+
+      Contexts are also responsible for managing your data, regardless
+      if it comes from the database, an external API or others.
+      \"\"\"
+    end
+    """
+  end
+
+  defp fresh_test_application_body(app_namespace) do
+    """
+    defmodule #{app_namespace}.Application do
+      use Application
+    end
+    """
+  end
+
+  defp update_mix_exs_deps_if_needed(
+         %{mix_config_path: path, current_path: current_path},
+         database,
+         skip_deps,
+         turso_ex_path
+       ) do
     replace_string = "{:desktop, \"~> 1.5\"}"
 
     {:ok, config_body} = File.read(path)
 
-    if String.contains?(config_body, replace_string) do
-      IO.puts("mix.exs deps already modified, skipping...")
-    else
-      Owl.IO.puts([Owl.Data.tag("* updating ", :yellow), "mix.exs"])
-
-      updated_config_body =
+    config_body =
+      if String.contains?(config_body, replace_string) do
+        IO.puts("mix.exs desktop deps already modified, skipping...")
         config_body
-        |> String.replace(
+      else
+        Owl.IO.puts([Owl.Data.tag("* updating ", :yellow), "mix.exs"])
+
+        String.replace(
+          config_body,
           ~r/defp deps do\n    \[\n/,
           "defp deps do\n    \[\n       {:desktop, \"~> 1.5\"}, \n{:wx, \"~> 1.1\", hex: :bridge, targets: [:android, :ios]},\n {:plug_crypto, github: \"thehaigo/plug_crypto\", override: true},\n #{if database == :sqlite, do: "{:exqlite, github: \"elixir-desktop/exqlite\", override: true},\n", else: ""}"
         )
+      end
 
+    updated_config_body =
+      if database == :turso do
+        case DesktopSetup.TursoScaffold.ensure_dependencies(
+               config_body,
+               current_path,
+               turso_ex_path
+             ) do
+          {:ok, updated} -> updated
+          {:error, reason} -> Mix.raise(reason)
+        end
+      else
+        config_body
+      end
+
+    changed? = updated_config_body != File.read!(path)
+
+    if changed? do
       File.write!(path, updated_config_body)
-      System.cmd("mix", ["deps.get"])
+
+      if skip_deps do
+        IO.puts("Skipping mix deps.get (--skip-deps).")
+      else
+        case System.cmd("mix", ["deps.get"], stderr_to_stdout: true) do
+          {_output, 0} -> :ok
+          {output, status} -> raise "mix deps.get failed with exit status #{status}: #{output}"
+        end
+      end
     end
   end
 
   defp update_application_ex_if_needed(
          %{
+           current_path: current_path,
            application_path: path,
            app_name: app_name,
            app_namespace: app_namespace,
-           app_config_path: config_path
+           app_config_path: config_path,
+           mix_config_path: mix_config_path
          },
          database
        ) do
-    replace_string = "Desktop.OS.home()"
-
     {:ok, config_body} = File.read(path)
 
-    if String.contains?(config_body, replace_string) do
-      IO.puts("#{app_name}.ex already modified, skipping...")
+    if database == :turso do
+      config = %{
+        current_path: current_path,
+        app_name: app_name,
+        app_namespace: app_namespace,
+        app_config_path: config_path,
+        mix_config_path: mix_config_path
+      }
+
+      case resolve_turso_application_update(config_body, config) do
+        {:ok, :unchanged, _updated} ->
+          IO.puts("#{app_name}.ex already matches the Turso desktop scaffold, skipping...")
+
+        {:ok, _action, updated} ->
+          Owl.IO.puts([Owl.Data.tag("* updating ", :yellow), "#{app_name}.ex"])
+          File.write!(path, updated)
+
+        {:error, reason} ->
+          Mix.raise(reason)
+      end
     else
-      Owl.IO.puts([Owl.Data.tag("* updating ", :yellow), "#{app_name}.ex"])
+      if String.contains?(config_body, "Desktop.OS.home()") do
+        IO.puts("#{app_name}.ex already modified, skipping...")
+      else
+        Owl.IO.puts([Owl.Data.tag("* updating ", :yellow), "#{app_name}.ex"])
 
-      updated_config_body = application_body(app_name, app_namespace, config_path, database)
+        include_finch = finch_dependency?(mix_config_path)
 
-      File.write!(path, updated_config_body)
+        updated_config_body =
+          application_body(app_name, app_namespace, config_path, database, include_finch)
+
+        File.write!(path, updated_config_body)
+      end
     end
   end
 
-  defp application_body(app_name, app_namespace, config_path, database) do
+  defp finch_dependency?(mix_config_path) do
+    {:ok, mix_config} = File.read(mix_config_path)
+    Regex.match?(~r/\{\s*:(?:req|finch)\s*,/, mix_config)
+  end
+
+  @doc false
+  def application_body(
+        app_name,
+        app_namespace,
+        config_path,
+        database,
+        include_finch \\ true,
+        project_root \\ File.cwd!()
+      ) do
     adapter = adapter_setting(app_namespace, config_path)
-    repo = repo_setting(app_name, app_namespace)
+    repo = repo_setting(app_name, app_namespace, project_root)
+    finch = if include_finch, do: "{Finch, name: #{app_namespace}.Finch},", else: ""
+
+    repo_config_update =
+      if database in [:sqlite, :turso] do
+        database_file = if database == :turso, do: "database.db", else: "database.sq3"
+
+        "if @env != :test do\n" <>
+          "          repo_config = Application.get_env(:#{app_name}, #{app_namespace}.Repo, [])\n" <>
+          "          Application.put_env(:#{app_name}, #{app_namespace}.Repo,\n" <>
+          "            Keyword.put(repo_config, :database, Path.join(config_dir(), \"#{database_file}\")))\n" <>
+          "        end"
+      else
+        ""
+      end
+
+    migration =
+      if database in [:sqlite, :turso] do
+        "if @env != :test do\n          #{app_namespace}.Repo.migration()\n        end"
+      else
+        ""
+      end
+
+    sync_children =
+      if database == :turso, do: "children ++ turso_sync_children()", else: "children"
+
+    sync_helpers = if database == :turso, do: turso_sync_helpers(app_namespace), else: ""
 
     """
     defmodule #{app_namespace} do
@@ -353,36 +675,38 @@ defmodule Mix.Tasks.Desktop.Install do
       def start(:normal, []) do
         File.mkdir_p!(config_dir())
 
-        #{if database == :sqlite, do: "Application.put_env(:#{app_name}, #{app_namespace}.Repo,
-        database: Path.join(config_dir(), \"/database.sq3\"))"}
+        #{repo_config_update}
 
         :session = :ets.new(:session, [:named_table, :public, read_concurrency: true])
 
         children = [
           #{repo}
           {Phoenix.PubSub, name: #{app_namespace}.PubSub},
-          {Finch, name: #{app_namespace}.Finch},
+          #{finch}
           #{app_namespace}Web.Endpoint
         ]
+        children = #{sync_children}
 
         opts = [strategy: :one_for_one, name: #{app_namespace}.Supervisor]
         {:ok, sup} = Supervisor.start_link(children, opts)
 
-        #{if database == :sqlite, do: "#{app_namespace}.Repo.migration()"}
+        #{migration}
 
-        #{adapter}
+        if Application.get_env(:#{app_name}, #{app_namespace}Web.Endpoint, [])[:server] do
+          #{adapter}
 
-        {:ok, _} =
-          Supervisor.start_child(sup, {
-            Desktop.Window,
-            [
-              app: @app,
-              id: #{app_namespace}Window,
-              title: "#{app_name}",
-              size: {400, 800},
-              url: "http://localhost:\#{port}"
-            ]
-          })
+          {:ok, _} =
+            Supervisor.start_child(sup, {
+              Desktop.Window,
+              [
+                app: @app,
+                id: #{app_namespace}Window,
+                title: "#{app_name}",
+                size: {400, 800},
+                url: "http://localhost:\#{port}"
+              ]
+            })
+        end
 
         if Desktop.OS.type() == IOS do
           {:ok, _} = Supervisor.start_child(sup, #{app_namespace}.MobileReconnect)
@@ -395,14 +719,47 @@ defmodule Mix.Tasks.Desktop.Install do
         #{app_namespace}Web.Endpoint.config_change(changed, removed)
         :ok
       end
+
+      #{sync_helpers}
     end
     """
   end
 
-  defp repo_setting(app_name, app_namespace) do
-    current_path = File.cwd!()
+  defp turso_sync_helpers(app_namespace) do
+    """
+    def sync_after_auth(token) when is_binary(token) and byte_size(token) > 0 do
+      repo_config = #{app_namespace}.Repo.config()
 
-    if File.exists?(Path.join([current_path, "lib", app_name, "repo.ex"])) do
+      with remote_url when is_binary(remote_url) <- Keyword.get(repo_config, :remote_url),
+           :ok <- TursoEx.update_token(repo_config, token) do
+        TursoEx.sync(#{app_namespace}.SyncPool)
+      else
+        nil -> {:error, :sync_not_configured}
+        {:error, _reason} = error -> error
+      end
+    end
+
+    def sync_after_auth(_token), do: {:error, :missing_auth_token}
+
+    defp turso_sync_children do
+      repo_config = #{app_namespace}.Repo.config()
+
+      if is_binary(Keyword.get(repo_config, :remote_url)) do
+        sync_config =
+          repo_config
+          |> Keyword.take([:database, :remote_url, :auth_token, :pool_size])
+          |> Keyword.put(:name, #{app_namespace}.SyncPool)
+
+        [TursoEx.child_spec(sync_config)]
+      else
+        []
+      end
+    end
+    """
+  end
+
+  defp repo_setting(app_name, app_namespace, project_root) do
+    if File.exists?(Path.join([project_root, "lib", app_name, "repo.ex"])) do
       "#{app_namespace}.Repo,"
     else
       ""
@@ -469,6 +826,25 @@ defmodule Mix.Tasks.Desktop.Install do
         )
 
       File.write!(path, updated_config_body)
+    end
+  end
+
+  defp update_repo_ex_if_needed(
+         %{repo_path: path, app_name: app_name, app_namespace: app_namespace},
+         :turso
+       ) do
+    {:ok, repo_body} = File.read(path)
+
+    case DesktopSetup.TursoScaffold.configure_repo(repo_body, app_name, app_namespace) do
+      {:ok, updated} when updated == repo_body ->
+        IO.puts("repo.ex already uses TursoEx, skipping...")
+
+      {:ok, updated} ->
+        Owl.IO.puts([Owl.Data.tag("* updating ", :yellow), "repo.ex"])
+        File.write!(path, updated)
+
+      {:error, reason} ->
+        Mix.raise(reason)
     end
   end
 
@@ -559,7 +935,10 @@ defmodule Mix.Tasks.Desktop.Install do
   end
 
   defp format_config_files do
-    System.cmd("mix", ["format"])
+    case System.cmd("mix", ["format"], stderr_to_stdout: true) do
+      {_output, 0} -> :ok
+      {output, status} -> raise "mix format failed with exit status #{status}: #{output}"
+    end
   end
 
   defp clean_build_path(%{build_path: build_path}) do

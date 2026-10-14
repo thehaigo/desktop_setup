@@ -2,26 +2,90 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
   @moduledoc "Installer Mix task for ElixirDesktop: `mix desktop.setup.ios`"
   use Mix.Task
 
+  alias DesktopSetup.IosScaffold
+
   @requirements ["app.config"]
 
   @shortdoc "Setup ElixirDesktop for iOS."
   def run(args) do
-    {parsed_args, _, _} =
-      OptionParser.parse(args, strict: [host_project_config: :string, task_settings: :string])
+    {parsed_args, positional, invalid} =
+      OptionParser.parse(args,
+        strict: [host_project_config: :string, task_settings: :string, scaffold_only: :boolean]
+      )
 
-    desktop_install_config() |> prompt_task_settings()
+    if positional != [] or invalid != [] do
+      Mix.raise("Unsupported desktop.setup.ios arguments.")
+    end
+
+    scaffold_only = parsed_args[:scaffold_only] == true
     Owl.IO.puts([Owl.Data.tag("* generating ", :green), "iOS project files"])
     host_project_config = DesktopSetup.Util.get_host_project_config(parsed_args)
+    native_project_path = Path.join(host_project_config.native_path, "ios")
 
-    if !File.exists?(host_project_config.native_path <> "/ios") do
-      make_native_project_dir(host_project_config)
-      copy_xcodegen_files(host_project_config)
-      prepare_source_files(host_project_config)
-      rename_sources_directory(host_project_config)
-      run_xcodegen(host_project_config, %{})
-      remove_xcodegen_files(host_project_config)
-    else
-      IO.puts("iOS Project already created, skipping...")
+    cond do
+      not File.exists?(native_project_path) ->
+        if not scaffold_only, do: desktop_install_config() |> prompt_task_settings()
+        make_native_project_dir(host_project_config)
+        copy_xcodegen_files(host_project_config)
+        prepare_source_files(host_project_config)
+        rename_sources_directory(host_project_config)
+
+        if scaffold_only do
+          IosScaffold.write_marker!(native_project_path)
+
+          IO.puts(
+            "iOS scaffold created without installing tools or fetching Carthage dependencies."
+          )
+        else
+          run_xcodegen(host_project_config, %{})
+          ensure_xcode_project!(native_project_path)
+          remove_xcodegen_files(native_project_path)
+        end
+
+      scaffold_only ->
+        IO.puts("Existing native/ios directory left unchanged in scaffold-only mode.")
+
+      IosScaffold.marker?(native_project_path) ->
+        resume_owned_scaffold!(host_project_config, native_project_path)
+
+      true ->
+        IO.puts(
+          "Existing iOS directory has no desktop_setup scaffold marker; leaving it unchanged."
+        )
+    end
+
+    :ok
+  end
+
+  defp resume_owned_scaffold!(host_project_config, native_project_path) do
+    project_generated? = xcode_project_generated?(native_project_path)
+
+    case IosScaffold.validate(native_project_path, allow_missing: project_generated?) do
+      :ok ->
+        if project_generated? do
+          IosScaffold.finalize_generated_project!(native_project_path)
+        else
+          desktop_install_config() |> prompt_task_settings()
+          run_xcodegen(host_project_config, %{})
+          IosScaffold.finalize_generated_project!(native_project_path)
+        end
+
+      {:error, issue} ->
+        Mix.raise(
+          "Refusing to resume or remove iOS scaffold files because ownership validation failed: #{inspect(issue)}. Existing files were left in place."
+        )
+    end
+  end
+
+  defp xcode_project_generated?(native_project_path) do
+    IosScaffold.xcode_project_generated?(native_project_path)
+  end
+
+  defp ensure_xcode_project!(native_project_path) do
+    unless xcode_project_generated?(native_project_path) do
+      Mix.raise(
+        "XcodeGen returned success but no .xcodeproj was created; scaffold specifications were retained."
+      )
     end
 
     :ok
@@ -149,12 +213,22 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
     |> File.mkdir_p()
   end
 
-  defp copy_xcodegen_files(%{native_path: native_path}) do
+  defp copy_xcodegen_files(%{native_path: native_path, current_path: current_path}) do
     priv_dir = :code.priv_dir(:desktop_setup)
     native_project_dir = Path.join(native_path, "ios")
     xcodegen_path = Path.join(priv_dir, "xcodegen")
 
-    File.cp_r(xcodegen_path, native_project_dir)
+    File.cp_r!(xcodegen_path, native_project_dir)
+    DesktopSetup.RuntimeConfig.copy_ios_files!(native_project_dir)
+
+    if DesktopSetup.TursoScaffold.turso_profile?(current_path) do
+      File.rm_rf!(Path.join(native_project_dir, "liberlang.xcframework"))
+      File.rm_rf!(Path.join(native_project_dir, "SHA256SUMS"))
+
+      IO.puts(
+        "Turso profile detected; the default Erlang runtime was omitted. Add a TursoEx-enabled iOS runtime before generating the Xcode project."
+      )
+    end
   end
 
   defp prepare_source_files(
@@ -205,7 +279,20 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
     File.rename(sources_path, new_sources_path)
   end
 
-  defp run_xcodegen(%{app_namespace: app_namespace, native_path: native_path}, _) do
+  defp run_xcodegen(
+         %{app_namespace: app_namespace, native_path: native_path},
+         _
+       ) do
+    native_project_path = Path.join(native_path, "ios")
+    project_root = Path.dirname(native_path)
+
+    if DesktopSetup.TursoScaffold.turso_profile?(project_root) do
+      case DesktopSetup.TursoScaffold.validate_ios_runtime(native_project_path) do
+        :ok -> :ok
+        {:error, reason} -> Mix.raise(reason)
+      end
+    end
+
     targets = []
     desktop_ios = "iOS"
     desktop_macos = if "macOS" in targets, do: "macOS", else: ""
@@ -223,35 +310,48 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
       {"DESKTOP_WATCHOS_INCLUDE_PATH", desktop_watchos_include_path}
     ]
 
-    native_project_path =
-      Path.join(native_path, "ios")
-
     if File.exists?("_build/tmp/xcodegen") do
       xcodegen_spec_path = Path.join(native_project_path, "project.yml")
 
-      System.cmd("carthage", ["bootstrap", "--platform", "iOS", "--use-xcframeworks"],
-        cd: "_build/tmp/xcodegen"
-      )
+      bootstrap_carthage_dependencies!(native_project_path)
 
-      System.cmd("swift", ["run", "xcodegen", "generate", "-s", xcodegen_spec_path],
+      run_command!("swift", ["run", "xcodegen", "generate", "-s", xcodegen_spec_path],
         cd: "_build/tmp/xcodegen",
         env: xcodegen_env
       )
     else
-      System.cmd("carthage", ["bootstrap", "--platform", "iOS", "--use-xcframeworks"],
-        cd: native_project_path
-      )
+      bootstrap_carthage_dependencies!(native_project_path)
 
-      System.cmd("xcodegen", ["generate"], cd: native_project_path, env: xcodegen_env)
+      run_command!("xcodegen", ["generate"], cd: native_project_path, env: xcodegen_env)
     end
   end
 
-  defp remove_xcodegen_files(%{native_path: native_path}) do
-    client_path = Path.join(native_path, "ios")
+  defp bootstrap_carthage_dependencies!(native_project_path) do
+    carthage_options = ["--platform", "iOS", "--use-xcframeworks"]
 
+    run_command!("carthage", ["bootstrap", "--no-build" | carthage_options],
+      cd: native_project_path
+    )
+
+    DesktopSetup.IosCarthage.patch_zipfoundation_checkout!(native_project_path)
+
+    run_command!("carthage", ["build" | carthage_options], cd: native_project_path)
+  end
+
+  defp run_command!(command, args, options) do
+    case System.cmd(command, args, Keyword.put(options, :stderr_to_stdout, true)) do
+      {output, 0} ->
+        if output != "", do: IO.write(output)
+        :ok
+
+      {output, status} ->
+        raise "#{command} failed with exit status #{status}: #{output}"
+    end
+  end
+
+  defp remove_xcodegen_files(client_path) do
     ["base_spec.yml", "project_watchos.yml", "project.yml", "skip_spec.yml"]
-    |> Enum.map(&Path.join(client_path, &1))
-    |> Enum.map(&File.rm/1)
+    |> Enum.each(&File.rm!(Path.join(client_path, &1)))
   end
 
   defp status_message(label, message) do
