@@ -133,6 +133,17 @@ defmodule DesktopSetup.TursoScaffold do
 
   @doc false
   def validate_ios_runtime(native_project_root) when is_binary(native_project_root) do
+    if DesktopSetup.IosSplitRuntime.selected_in_scaffold?(native_project_root) do
+      case DesktopSetup.IosSplitRuntime.validate_scaffold(native_project_root, "turso_ex") do
+        :ok -> :ok
+        _ -> {:error, "The selected split iOS runtime is not a verified TursoEx package."}
+      end
+    else
+      validate_bundled_ios_runtime(native_project_root)
+    end
+  end
+
+  defp validate_bundled_ios_runtime(native_project_root) do
     manifest_path = Path.join(native_project_root, "ios-runtime.manifest")
 
     with {:ok, manifest} <- File.read(manifest_path),
