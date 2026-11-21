@@ -286,11 +286,21 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
     native_project_path = Path.join(native_path, "ios")
     project_root = Path.dirname(native_path)
 
-    if DesktopSetup.TursoScaffold.turso_profile?(project_root) do
-      case DesktopSetup.TursoScaffold.validate_ios_runtime(native_project_path) do
-        :ok -> :ok
-        {:error, reason} -> Mix.raise(reason)
-      end
+    cond do
+      DesktopSetup.IosSplitRuntime.selected_in_scaffold?(native_project_path) ->
+        case DesktopSetup.IosSplitRuntime.validate_scaffold(native_project_path) do
+          :ok -> :ok
+          {:error, reason} -> Mix.raise("Invalid staged iOS split runtime: #{inspect(reason)}")
+        end
+
+      DesktopSetup.TursoScaffold.turso_profile?(project_root) ->
+        case DesktopSetup.TursoScaffold.validate_ios_runtime(native_project_path) do
+          :ok -> :ok
+          {:error, reason} -> Mix.raise(reason)
+        end
+
+      true ->
+        :ok
     end
 
     targets = []

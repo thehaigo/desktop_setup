@@ -5,13 +5,15 @@ defmodule DesktopSetup.IosSplitRuntime do
 
   @directory "desktop-split-runtime"
   @manifest "ios-runtime.manifest"
-  @profiles ~w(none turso_ex)
+  @profiles ~w(none turso exqlite)
   @core ~w(liberlang_core liberlang_nif_registry)
-  @optional ~w(libturso_ex)
   @legacy "      - framework: liberlang.xcframework\n        embed: false\n"
   @block ~r/^      # desktop_setup split runtime start\n(?:      - framework: desktop-split-runtime\/[0-9a-f]{64}\/[a-z_]+\.xcframework\n        embed: false\n){2,3}      # desktop_setup split runtime end\n/m
 
   def stage(manifest_path, destination, profile, opts \\ [])
+
+  def stage(manifest_path, destination, "turso_ex", opts),
+    do: stage(manifest_path, destination, "turso", opts)
 
   def stage(manifest_path, destination, profile, opts) when profile in @profiles do
     destination = Path.expand(destination)
@@ -42,17 +44,25 @@ defmodule DesktopSetup.IosSplitRuntime do
     end
   end
 
-  def validate_scaffold(destination, profile) when profile in @profiles do
+  def validate_scaffold(destination, profile \\ :selected)
+
+  def validate_scaffold(destination, "turso_ex"), do: validate_scaffold(destination, "turso")
+
+  def validate_scaffold(destination, profile) when profile in [:selected | @profiles] do
     with {:ok, spec} <- File.read(Path.join(destination, "project.yml")),
          [block] <- runtime_blocks(spec),
          [_, id] <- Regex.run(~r/desktop-split-runtime\/([0-9a-f]{64})\//, block),
-         true <- block == block(references(profile, id)),
          root <- Path.join([destination, @directory, id]),
          :ok <- regular_directory(Path.join(destination, @directory)),
          :ok <- regular_directory(root),
          {:ok, contents} <- read_manifest(Path.join(root, @manifest)),
          true <- sha256(contents) == id,
-         {:ok, manifest} <- parse(contents, profile),
+         {:ok, %{"fields" => %{"context.nif.profile" => stored}}} <-
+           RuntimeManifest.parse(contents),
+         requested <- if(profile == :selected, do: canonical_profile(stored), else: profile),
+         true <- requested in @profiles,
+         true <- block == block(references(requested, id)),
+         {:ok, manifest} <- parse(contents, requested),
          :ok <- RuntimeManifest.validate_source_artifacts(manifest, root) do
       :ok
     else
@@ -66,9 +76,10 @@ defmodule DesktopSetup.IosSplitRuntime do
          %{
            "platform" => "ios",
            "context.runtime_layout" => "split",
-           "context.nif.profile" => ^profile,
+           "context.nif.profile" => stored,
            "context.openssl.version" => openssl_version
          } <- fields,
+         true <- canonical_profile(stored) == profile,
          true <- supported_openssl?(openssl_version),
          true <- selected_artifacts?(artifacts, profile) do
       {:ok, manifest}
@@ -107,7 +118,11 @@ defmodule DesktopSetup.IosSplitRuntime do
   end
 
   defp frameworks("none"), do: @core
-  defp frameworks("turso_ex"), do: @core ++ @optional
+  defp frameworks("turso"), do: @core ++ ["libturso_ex"]
+  defp frameworks("exqlite"), do: @core ++ ["libexqlite"]
+
+  defp canonical_profile("turso_ex"), do: "turso"
+  defp canonical_profile(profile), do: profile
 
   defp references(profile, id),
     do: Enum.map(frameworks(profile), &Path.join([@directory, id, &1 <> ".xcframework"]))

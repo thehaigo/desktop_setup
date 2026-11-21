@@ -5,16 +5,32 @@ static XCFrameworks and does not build OTP or compile native dependencies.
 
 Obtain a trusted split output from `mix package.ios.runtime.split` in the
 runtimes project. The output is built for exactly one native profile:
-`none` retains the standard OTP runtime and OTP NIFs, and `turso_ex` also
-links TursoEx. Keep each package alongside its own `ios-runtime.manifest`.
-The selected package must match the application's BEAM dependencies.
+
+| Profile | Optional static NIF |
+| --- | --- |
+| `turso` | TursoEx (`libturso_ex.xcframework`) |
+| `exqlite` | Exqlite (`libexqlite.xcframework`) |
+| `none` | No database NIF (standard OTP NIFs are retained) |
+
+Keep each package alongside its own `ios-runtime.manifest`. The selected
+package must match the application's BEAM dependencies. The old `turso_ex`
+selector and manifest value remain compatible.
 
 From the host Mix project, use:
 
 ```sh
-mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile none
-mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile turso_ex --destination native/iphone --json
+mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest
+mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile exqlite
+mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile turso --destination native/iphone --json
 ```
+
+Unless `--profile` is supplied, the selector reads the host project's build
+configuration for the current Mix environment. A configured TursoEx Ecto repo
+selects `turso`, an Ecto SQLite3 repo selects `exqlite`, and no configured
+Ecto repo selects `none`. If the configured repos disagree or their adapter
+cannot be determined, specify `--profile` explicitly. Inference does not start
+the host app or connect to a database; an explicit profile always takes
+precedence. The supplied manifest must match the selected profile.
 
 The selector checks the manifest layout, profile, OpenSSL version and the
 digest and size of every expected artifact before writing. The consumer
@@ -28,7 +44,7 @@ For a new XcodeGen project:
 
 ```sh
 mix desktop.setup.ios --scaffold-only
-mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile turso_ex --configure-xcodegen
+mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --configure-xcodegen
 mix desktop.setup.ios
 ```
 
@@ -38,8 +54,8 @@ different profile before Xcode generation. It does not edit an existing
 `.xcodeproj`. For a handwritten/generated Xcode project, add the printed
 framework references to the target as **Do Not Embed** and remove the
 legacy framework from the target's link inputs, not from disk. Link the
-core and exactly one selected registry, and link the TursoEx framework only
-for `turso_ex`. `--json` provides the stage root and relative references.
+core and exactly one selected registry, and link only the optional framework
+for that profile, if any. `--json` provides the stage root and relative references.
 
 Manifest hashes check package integrity, not publisher authenticity or
 runtime behavior. Confirm both device and Simulator links on the desired
@@ -63,5 +79,6 @@ manifest, back up the currently active directory, then swap the whole set
 into the stable path. Do not overwrite individual artifacts in place or
 leave an optional extra framework from the old profile. For repeated
 updates under the same profile the target's existing stable references
-need no change. Switching between profiles requires explicitly adding or
-removing the TursoEx reference. No automatic activation is performed.
+need no change. Switching between profiles requires explicitly adding,
+replacing, or removing the optional database NIF reference. No automatic
+activation is performed.

@@ -10,6 +10,7 @@ defmodule DesktopSetup.IosSplitRuntimeTest do
     destination = mkdir(root, "native")
     none = package(root, "none")
     turso = package(root, "turso_ex")
+    sqlite = package(root, "exqlite")
     old = Path.join(destination, "liberlang.xcframework")
     File.mkdir!(old)
     File.write!(Path.join(old, "keep"), "legacy")
@@ -19,7 +20,17 @@ defmodule DesktopSetup.IosSplitRuntimeTest do
     assert {:ok, second} = IosSplitRuntime.stage(turso, destination, "turso_ex")
     assert length(first.references) == 2
     refute Enum.any?(first.references, &String.contains?(&1, "libturso_ex"))
+    assert second.profile == "turso"
+    assert {:ok, ^second} = IosSplitRuntime.stage(turso, destination, "turso")
     assert length(second.references) == 3
+    assert {:ok, third} = IosSplitRuntime.stage(sqlite, destination, "exqlite")
+    assert length(third.references) == 3
+    assert Enum.any?(third.references, &String.ends_with?(&1, "/libexqlite.xcframework"))
+    refute Enum.any?(third.references, &String.contains?(&1, "libturso_ex"))
+
+    assert {:error, :invalid_split_manifest_or_profile} =
+             IosSplitRuntime.stage(sqlite, destination, "turso")
+
     assert File.read!(Path.join(old, "keep")) == "legacy"
 
     core = "liberlang_core.xcframework/ios-arm64/liberlang_core.a"
@@ -70,6 +81,7 @@ defmodule DesktopSetup.IosSplitRuntimeTest do
              IosSplitRuntime.stage(none, destination, "none", configure_xcodegen: true)
 
     assert :ok = IosSplitRuntime.validate_scaffold(destination, "none")
+    assert :ok = IosSplitRuntime.validate_scaffold(destination)
     assert {:error, _} = TursoScaffold.validate_ios_runtime(destination)
 
     assert {:ok, second} =
@@ -81,9 +93,26 @@ defmodule DesktopSetup.IosSplitRuntimeTest do
     refute String.contains?(body, first.manifest_sha256)
     assert :ok = IosScaffold.validate(destination)
     assert :ok = TursoScaffold.validate_ios_runtime(destination)
+    assert :ok = IosSplitRuntime.validate_scaffold(destination)
 
     assert {:ok, ^second} =
              IosSplitRuntime.stage(turso, destination, "turso_ex", configure_xcodegen: true)
+
+    sqlite = package(root, "exqlite")
+
+    assert {:ok, third} =
+             IosSplitRuntime.stage(sqlite, destination, "exqlite", configure_xcodegen: true)
+
+    assert :ok = IosSplitRuntime.validate_scaffold(destination)
+    assert :ok = IosSplitRuntime.validate_scaffold(destination, "exqlite")
+    assert {:error, _} = IosSplitRuntime.validate_scaffold(destination, "turso")
+    assert Enum.all?(third.references, &String.contains?(File.read!(spec), &1))
+    refute String.contains?(File.read!(spec), "libturso_ex")
+
+    File.write!(spec, String.replace(File.read!(spec), "libexqlite", "libturso_ex"))
+
+    assert {:error, :invalid_split_runtime_scaffold} =
+             IosSplitRuntime.validate_scaffold(destination)
   end
 
   @tag :tmp_dir
@@ -158,9 +187,14 @@ defmodule DesktopSetup.IosSplitRuntimeTest do
   defp package(root, profile) do
     package = mkdir(root, profile)
 
-    names =
-      ~w(liberlang_core liberlang_nif_registry) ++
-        if(profile == "none", do: [], else: ["libturso_ex"])
+    optional =
+      case profile do
+        "none" -> []
+        "exqlite" -> ["libexqlite"]
+        _ -> ["libturso_ex"]
+      end
+
+    names = ~w(liberlang_core liberlang_nif_registry) ++ optional
 
     paths =
       for name <- names,

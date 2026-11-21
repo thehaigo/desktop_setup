@@ -1,10 +1,11 @@
 defmodule Mix.Tasks.Desktop.Setup.Ios.Runtime do
   @shortdoc "Select and stage a verified split iOS runtime without rebuilding OTP"
   @moduledoc """
-  Select an existing split runtime package for an iOS project.
+  Select an existing split runtime package for an iOS project. If omitted,
+  the profile is inferred from the host project's configured Ecto repos.
 
-      mix desktop.setup.ios.runtime --manifest PATH --profile none|turso_ex
-      mix desktop.setup.ios.runtime --manifest PATH --profile none|turso_ex --destination native/iphone
+      mix desktop.setup.ios.runtime --manifest PATH
+      mix desktop.setup.ios.runtime --manifest PATH --profile turso|exqlite|none --destination native/iphone
 
   For an untouched desktop_setup-owned scaffold, pass `--configure-xcodegen` to
   select the static framework references in the scaffold. Existing Xcode projects
@@ -26,13 +27,14 @@ defmodule Mix.Tasks.Desktop.Setup.Ios.Runtime do
       )
 
     if positional != [] or invalid != [] or options[:manifest] in [nil, ""] or
-         options[:profile] not in ~w(none turso_ex) or
+         options[:profile] not in [nil | ~w(turso exqlite none turso_ex)] or
          length(Keyword.keys(options)) != length(Enum.uniq(Keyword.keys(options))) do
       Mix.raise(
-        "Use --manifest PATH --profile none|turso_ex [--destination DIR] [--configure-xcodegen] [--json]."
+        "Use --manifest PATH [--profile turso|exqlite|none] [--destination DIR] [--configure-xcodegen] [--json]."
       )
     end
 
+    profile = options[:profile] || detect_profile!()
     destination = options[:destination] || "native/ios"
 
     json? = options[:json] == true
@@ -40,7 +42,7 @@ defmodule Mix.Tasks.Desktop.Setup.Ios.Runtime do
     case DesktopSetup.IosSplitRuntime.stage(
            options[:manifest],
            destination,
-           options[:profile],
+           profile,
            configure_xcodegen: options[:configure_xcodegen]
          ) do
       {:ok, result} when json? ->
@@ -58,7 +60,17 @@ defmodule Mix.Tasks.Desktop.Setup.Ios.Runtime do
         end)
 
       {:error, reason} ->
-        Mix.raise("iOS split runtime setup refused: #{inspect(reason)}")
+        Mix.raise(
+          "iOS split runtime setup refused for profile #{profile}: #{inspect(reason)}. " <>
+            "Supply a matching --manifest, or override the detected profile with --profile."
+        )
+    end
+  end
+
+  defp detect_profile! do
+    case DesktopSetup.IosRuntimeProfile.detect() do
+      {:ok, profile} -> profile
+      {:error, message} -> Mix.raise(message)
     end
   end
 end
