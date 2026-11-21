@@ -2,7 +2,7 @@ defmodule Mix.Tasks.Desktop.Setup.Ios.Runtime do
   @shortdoc "Select and stage a verified split iOS runtime without rebuilding OTP"
   @moduledoc """
   Select an existing split runtime package for an iOS project. If omitted,
-  the profile is inferred from the host project's configured Ecto repos.
+  the profile is inferred from the configured Ecto repos for the iOS release.
 
       mix desktop.setup.ios.runtime --manifest PATH
       mix desktop.setup.ios.runtime --manifest PATH --profile turso|exqlite|none --destination native/iphone
@@ -68,7 +68,9 @@ defmodule Mix.Tasks.Desktop.Setup.Ios.Runtime do
   end
 
   defp detect_profile! do
-    case DesktopSetup.IosRuntimeProfile.detect() do
+    # Keep the outer Mix task in its invocation context (desktop_setup is
+    # often a dev-only dependency), but match the release built by run_mix.
+    case DesktopSetup.IosRuntimeProfile.detect(:prod, :ios) do
       {:ok, profile} -> profile
       {:error, message} -> Mix.raise(message)
     end

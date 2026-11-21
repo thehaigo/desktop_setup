@@ -103,6 +103,46 @@ defmodule DesktopSetup.IosRuntimeProfileTest do
   end
 
   @tag :tmp_dir
+  test "iOS release context selects its adapter without changing the invoking Mix context", %{
+    tmp_dir: root
+  } do
+    repos(root)
+
+    write(root, "config/config.exs", """
+    import Config
+    config :profile_fixture, ecto_repos: [Fixture.SQLite]
+    import_config "\#{config_env()}.exs"
+    """)
+
+    write(root, "config/dev.exs", "import Config")
+
+    write(root, "config/prod.exs", """
+    import Config
+    if config_target() == :ios do
+      config :profile_fixture, ecto_repos: [Fixture.Turso]
+    end
+    """)
+
+    in_project(root, [], :dev, :host, fn ->
+      before_env = Application.get_all_env(:profile_fixture)
+      before_apps = Application.started_applications()
+
+      assert IosRuntimeProfile.detect() == {:ok, "exqlite"}
+      assert IosRuntimeProfile.detect(:prod, :host) == {:ok, "exqlite"}
+      assert IosRuntimeProfile.detect(:dev, :ios) == {:ok, "exqlite"}
+      assert IosRuntimeProfile.detect(:prod, :ios) == {:ok, "turso"}
+      assert Mix.env() == :dev
+      assert Mix.target() == :host
+      assert Application.get_all_env(:profile_fixture) == before_env
+      assert Application.started_applications() == before_apps
+      refute Code.loaded?(Fixture.Turso)
+      refute Code.loaded?(Fixture.SQLite)
+    end)
+
+    refute File.exists?(Path.join(root, "_build"))
+  end
+
+  @tag :tmp_dir
   test "custom config and active elixirc paths are used", %{tmp_dir: root} do
     write(
       root,
@@ -143,6 +183,62 @@ defmodule DesktopSetup.IosRuntimeProfileTest do
     """)
 
     assert detect(root, [ecto_repos: [Fixture.Nested]], []) == {:ok, "exqlite"}
+  end
+
+  @tag :tmp_dir
+  test "module-relative alias AST returns explicit guidance instead of raising", %{tmp_dir: root} do
+    for source <- [
+          """
+          defmodule Fixture do
+            defmodule __MODULE__.Repo do
+              use Ecto.Repo, adapter: Ecto.Adapters.SQLite3
+            end
+          end
+          """,
+          """
+          defmodule Fixture.Repo do
+            alias __MODULE__.Local, as: Ecto
+            use Ecto.Repo, adapter: Ecto.Adapters.Postgres
+          end
+          """,
+          """
+          defmodule Fixture.Repo do
+            use Ecto.Repo, adapter: __MODULE__.Adapter
+          end
+          """
+        ] do
+      write(root, "lib/repo.ex", source)
+      assert {:error, message} = detect(root, [ecto_repos: [Fixture.Repo]], [])
+      assert message =~ "--profile"
+    end
+  end
+
+  @tag :tmp_dir
+  test "grouped aliases in or around a configured repo cannot hide adapter shadowing", %{
+    tmp_dir: root
+  } do
+    for source <- [
+          """
+          alias Custom.{Ecto}
+          defmodule Fixture.Repo do
+            use Ecto.Repo, adapter: Ecto.Adapters.Postgres
+          end
+          """,
+          """
+          defmodule Fixture.Repo do
+            alias Custom.{Ecto}
+            use Ecto.Repo, adapter: Ecto.Adapters.Postgres
+          end
+          """
+        ] do
+      write(root, "lib/repo.ex", source)
+      assert {:error, message} = detect(root, [ecto_repos: [Fixture.Repo]], [])
+      assert message =~ "unsupported alias declaration"
+      assert message =~ "--profile"
+    end
+
+    repos(root)
+    assert detect(root, [ecto_repos: [Fixture.SQLite]], []) == {:ok, "exqlite"}
   end
 
   @tag :tmp_dir
@@ -249,6 +345,10 @@ defmodule DesktopSetup.IosRuntimeProfileTest do
   end
 
   defp in_project(root, options, env \\ :test, target \\ :host) do
+    in_project(root, options, env, target, &IosRuntimeProfile.detect/0)
+  end
+
+  defp in_project(root, options, env, target, fun) do
     old_env = Mix.env()
     old_target = Mix.target()
     previous = Process.get({FixtureProject, :config})
@@ -259,7 +359,7 @@ defmodule DesktopSetup.IosRuntimeProfileTest do
     Mix.Project.push(FixtureProject, Path.join(root, "mix.exs"))
 
     try do
-      File.cd!(root, fn -> IosRuntimeProfile.detect() end)
+      File.cd!(root, fun)
     after
       Mix.Project.pop()
       Mix.env(old_env)

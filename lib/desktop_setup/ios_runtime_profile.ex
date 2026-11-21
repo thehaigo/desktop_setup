@@ -2,11 +2,11 @@ defmodule DesktopSetup.IosRuntimeProfile do
   @moduledoc """
   Infers an iOS runtime profile from the current Mix project's configured repos.
 
-  Reads build-time config for the active Mix environment/target, then inspects
+  Reads build-time config for the selected Mix environment/target, then inspects
   the configured repo modules' source AST. It does not compile/load app modules,
   start applications, invoke repo callbacks, or open databases. Runtime config
   is deliberately not evaluated. Runtime-only repos and dynamic/custom repo
-  macros require an explicit profile from the caller.
+  macros and unresolved aliases require an explicit profile from the caller.
 
   PostgreSQL and MyXQL need no optional NIF managed by this selector, so they
   do not conflict with a SQLite/Turso selection; alone they return "none".
@@ -15,13 +15,24 @@ defmodule DesktopSetup.IosRuntimeProfile do
 
   @guidance "Choose --profile turso|exqlite|none explicitly after checking the active repos."
 
+  @doc "Detects using the caller's active Mix environment and target."
   @spec detect() :: {:ok, String.t()} | {:error, String.t()}
-  def detect do
+  def detect, do: detect(Mix.env(), Mix.target())
+
+  @doc """
+  Detects using the given environment and target for `Config.Reader` only.
+
+  The loaded Mix project still supplies its source paths. Applications whose
+  release repos live outside those paths must select a profile explicitly.
+  This does not change the caller's active Mix environment or target.
+  """
+  @spec detect(atom(), atom()) :: {:ok, String.t()} | {:error, String.t()}
+  def detect(env, target) when is_atom(env) and is_atom(target) do
     if Mix.Project.get() do
       config = Mix.Project.config()
       root = Mix.Project.project_file() |> Path.dirname() |> Path.expand()
 
-      with {:ok, configured} <- read_config(config, root),
+      with {:ok, configured} <- read_config(config, root, env, target),
            {:ok, projects} <- projects(config, root),
            {:ok, repos} <- configured_repos(configured, projects),
            {:ok, profiles} <- repo_profiles(repos, projects) do
@@ -43,13 +54,13 @@ defmodule DesktopSetup.IosRuntimeProfile do
     end
   end
 
-  defp read_config(config, root) do
+  defp read_config(config, root, env, target) do
     path = Path.expand(config[:config_path] || "config/config.exs", root)
 
     cond do
       File.regular?(path) ->
         # Config.Reader returns config without mutating Application environment.
-        {:ok, Config.Reader.read!(path, env: Mix.env(), target: Mix.target())}
+        {:ok, Config.Reader.read!(path, env: env, target: target)}
 
       path == Path.join(root, "config/config.exs") and not File.exists?(path) ->
         {:ok, []}
@@ -60,7 +71,7 @@ defmodule DesktopSetup.IosRuntimeProfile do
   rescue
     _ ->
       error(
-        "Could not evaluate the caller's build config for MIX_ENV=#{Mix.env()} and MIX_TARGET=#{Mix.target()}."
+        "Could not evaluate the caller's build config for MIX_ENV=#{env} and MIX_TARGET=#{target}."
       )
   end
 
@@ -222,7 +233,7 @@ defmodule DesktopSetup.IosRuntimeProfile do
         value -> [value]
       end
 
-    {uses, _aliases} =
+    {uses, aliases} =
       Enum.reduce(statements, {[], aliases}, fn
         {:use, _, [module | options]} = statement, {uses, aliases} ->
           profile =
@@ -240,8 +251,11 @@ defmodule DesktopSetup.IosRuntimeProfile do
            add_alias(statement, aliases)}
       end)
 
-    case uses do
-      [{:ok, profile}] ->
+    case {Map.get(aliases, :unresolved_alias, false), uses} do
+      {true, _} ->
+        error("Configured repo #{name} has an unsupported alias declaration in scope.")
+
+      {false, [{:ok, profile}]} ->
         {:ok, profile}
 
       _ ->
@@ -285,15 +299,29 @@ defmodule DesktopSetup.IosRuntimeProfile do
         _ -> nil
       end
 
-    if name && as, do: Map.put(aliases, as, name), else: aliases
+    if name && as && not String.contains?(as, ".") do
+      Map.put(aliases, as, name)
+    else
+      # Grouped and dynamic aliases can shadow an otherwise recognized name.
+      # Keep that uncertainty in the lexical scope instead of guessing.
+      Map.put(aliases, :unresolved_alias, true)
+    end
   end
 
   defp add_alias(_, aliases), do: aliases
 
-  defp module_name({:__aliases__, _, [:"Elixir" | parts]}, _aliases), do: Enum.join(parts, ".")
+  defp module_name({:__aliases__, _, [first | rest]}, aliases) when is_atom(first) do
+    if Enum.all?(rest, &is_atom/1) do
+      case first do
+        Elixir ->
+          Enum.join(rest, ".")
 
-  defp module_name({:__aliases__, _, [first | rest]}, aliases),
-    do: Enum.join([Map.get(aliases, Atom.to_string(first), Atom.to_string(first)) | rest], ".")
+        head ->
+          head = Atom.to_string(head)
+          Enum.join([Map.get(aliases, head, head) | rest], ".")
+      end
+    end
+  end
 
   defp module_name(module, _) when is_atom(module) and module not in [nil, false, true],
     do: module |> Atom.to_string() |> String.trim_leading("Elixir.")

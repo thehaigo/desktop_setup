@@ -25,12 +25,16 @@ mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile
 ```
 
 Unless `--profile` is supplied, the selector reads the host project's build
-configuration for the current Mix environment. A configured TursoEx Ecto repo
+configuration for the iOS release (`prod`, target `ios`), matching the
+standard iOS `run_mix`, even when the setup command is invoked from a normal
+development shell. A configured TursoEx Ecto repo
 selects `turso`, an Ecto SQLite3 repo selects `exqlite`, and no configured
 Ecto repo selects `none`. If the configured repos disagree or their adapter
 cannot be determined, specify `--profile` explicitly. Inference does not start
 the host app or connect to a database; an explicit profile always takes
-precedence. The supplied manifest must match the selected profile.
+precedence. If a customized build uses a different release context or
+chooses a Repo in runtime-only config, pass the intended profile explicitly.
+The supplied manifest must match the selected profile.
 
 The selector checks the manifest layout, profile, OpenSSL version and the
 digest and size of every expected artifact before writing. The consumer
