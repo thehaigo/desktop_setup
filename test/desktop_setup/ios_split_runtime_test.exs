@@ -112,6 +112,43 @@ defmodule DesktopSetup.IosSplitRuntimeTest do
     assert Enum.all?(references, &File.dir?(Path.join(destination, &1)))
   end
 
+  @tag :tmp_dir
+  test "accepts OpenSSL security updates in the supported series but rejects older or untested versions",
+       %{
+         tmp_dir: root
+       } do
+    destination = mkdir(root, "native")
+    manifest = package(root, "none")
+    base = File.read!(manifest)
+
+    for version <- ~w(3.5.9 3.5.10) do
+      File.write!(
+        manifest,
+        String.replace(
+          base,
+          "context.openssl.version=3.5.9",
+          "context.openssl.version=#{version}"
+        )
+      )
+
+      assert {:ok, _} = IosSplitRuntime.stage(manifest, destination, "none")
+    end
+
+    for version <- ~w(3.5.8 3.0.18 3.6.0 3.5.10-rc.1 invalid) do
+      File.write!(
+        manifest,
+        String.replace(
+          base,
+          "context.openssl.version=3.5.9",
+          "context.openssl.version=#{version}"
+        )
+      )
+
+      assert {:error, :invalid_split_manifest_or_profile} =
+               IosSplitRuntime.stage(manifest, destination, "none")
+    end
+  end
+
   defp mkdir(root, name) do
     path = Path.join(root, name)
     File.mkdir!(path)

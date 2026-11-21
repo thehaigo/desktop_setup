@@ -17,7 +17,9 @@ mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile
 ```
 
 The selector checks the manifest layout, profile, OpenSSL version and the
-digest and size of every expected artifact before writing. It installs under
+digest and size of every expected artifact before writing. The consumer
+accepts stable OpenSSL 3.5 releases from 3.5.9 onward; the producer pins
+the source version used for each build. It installs under
 `desktop-split-runtime/<manifest SHA-256>/` inside the existing native
 directory. Repeating a selection verifies the already staged files. It does
 not overwrite the legacy XCFramework or erase any previous packages.
@@ -43,3 +45,23 @@ Manifest hashes check package integrity, not publisher authenticity or
 runtime behavior. Confirm both device and Simulator links on the desired
 profile before using it in an app. The bundled framework remains available
 for reverting the Xcode references.
+
+## Update an existing Xcode project
+
+Stage the new trusted package with `--json`; it is verified at a new
+immutable path and the old selection is left available. Close any running
+builds. In the existing target, replace the old runtime references with
+the returned set, keeping all inputs **Do Not Embed**. Rebuild the device and
+Simulator variants before removing any rollback copy. Revert to the previous
+references if validation fails; the selector does not rewrite a generated
+`.pbxproj`.
+
+If the project maintains stable framework references under its own active
+runtime directory, use the staged `root` as the complete set. With no build
+running, prepare a sibling directory containing the returned frameworks and
+manifest, back up the currently active directory, then swap the whole set
+into the stable path. Do not overwrite individual artifacts in place or
+leave an optional extra framework from the old profile. For repeated
+updates under the same profile the target's existing stable references
+need no change. Switching between profiles requires explicitly adding or
+removing the TursoEx reference. No automatic activation is performed.

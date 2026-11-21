@@ -67,14 +67,27 @@ defmodule DesktopSetup.IosSplitRuntime do
            "platform" => "ios",
            "context.runtime_layout" => "split",
            "context.nif.profile" => ^profile,
-           "context.openssl.version" => "3.5.9"
+           "context.openssl.version" => openssl_version
          } <- fields,
+         true <- supported_openssl?(openssl_version),
          true <- selected_artifacts?(artifacts, profile) do
       {:ok, manifest}
     else
       _ -> {:error, :invalid_split_manifest_or_profile}
     end
   end
+
+  defp supported_openssl?(version) when is_binary(version) do
+    case Version.parse(version) do
+      {:ok, %Version{major: 3, minor: 5, patch: patch, pre: [], build: nil}} when patch >= 9 ->
+        true
+
+      _ ->
+        false
+    end
+  end
+
+  defp supported_openssl?(_), do: false
 
   defp selected_artifacts?(artifacts, profile) do
     expected =
