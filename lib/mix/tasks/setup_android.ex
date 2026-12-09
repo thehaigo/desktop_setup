@@ -81,6 +81,7 @@ defmodule Mix.Tasks.Desktop.Setup.Android do
       "app/src/main/cpp/native-lib.cpp",
       "app/src/main/java/com/example/template_app",
       "app/src/main/java/com/example/template_app/Bridge.kt",
+      "app/src/main/java/com/example/template_app/LiveViewRecovery.kt",
       "app/src/main/java/com/example/template_app/MainActivity.kt",
       "app/src/main/java/com/example/template_app/SafeZipExtractor.kt",
       "app/src/main/res/values/strings.xml",

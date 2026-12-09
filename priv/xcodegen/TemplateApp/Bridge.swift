@@ -49,9 +49,7 @@ class Bridge {
     private var isReconnectAttemptInProgress = false
     private var isForceReconnectInProgress = false
     private var backgroundEnteredAt: Date?
-    private var shouldRecreateWebViewOnBridgeAccept = false
-    private var deferURLLoadsUntilWebViewRecreated = false
-    private let longSleepThreshold: TimeInterval = 20
+    private var liveViewVerification: Task<Void, Never>?
     private let listenerRestartDelay: TimeInterval = 0.1
     private let bridgeAcceptReconnectDelay: TimeInterval = 0.05
     private let maximumNavigationRetries = 2
@@ -59,6 +57,10 @@ class Bridge {
     private let navigationTimeout: TimeInterval = 15
 
     func setWebView(view: WebViewController) {
+        if !isCurrentWebView(view.webview.webview) {
+            liveViewVerification?.cancel()
+            cancelWebViewRecoveryScript()
+        }
         self.webview = view
         if let pending = recoveryGate.pendingNavigation {
             _ = recoveryGate.bindWebView(
@@ -73,10 +75,6 @@ class Bridge {
     func setURL(url: String) {
         lastURL = normalizedURL(URL(string: url))
         DesktopStartupTimeline.mark(.endpointURLReceived)
-        guard !deferURLLoadsUntilWebViewRecreated else {
-            print("Bridge: deferring load of \(lastURL?.absoluteString ?? url) until WebView recreation completes")
-            return
-        }
         loadURL()
     }
 
@@ -242,13 +240,17 @@ class Bridge {
         pendingReconnectOnBridgeAccept = false
         isReconnectAttemptInProgress = false
         isForceReconnectInProgress = false
-        shouldRecreateWebViewOnBridgeAccept = false
-        deferURLLoadsUntilWebViewRecreated = false
+        liveViewVerification?.cancel()
         disconnectWebSocketInWebView()
+    }
+
+    private func cancelWebViewRecoveryScript() {
+        webview?.evaluateJavaScript("window.__bridgeCancelRecovery && window.__bridgeCancelRecovery()")
     }
 
     private func disconnectWebSocketInWebView() {
         webview?.evaluateJavaScript("""
+            if (window.__bridgeCancelRecovery) window.__bridgeCancelRecovery();
             if (!window.__bridgeSuspended) {
                 window.__bridgeSuspended = true;
                 if (window.liveSocket) {
@@ -289,10 +291,9 @@ class Bridge {
         lifecycleLogger.info("event=foreground_reinit")
         print("Bridge: reinit start lastURL=\(String(describing: lastURL)) currentURL=\(String(describing: webview?.webview.webview.url))")
 
-        if !appWasSuspended {
-            attemptReconnectWithFallback(reason: "active-no-suspend")
-            return
-        }
+        // Returning from .inactive (for example Control Center) is not a resume
+        // after suspension. Do not disturb a healthy page or transport.
+        guard appWasSuspended else { return }
 
         // The app is active now. Keep the background duration before clearing
         // the suspension flag so the pending bridge accept can start recovery.
@@ -301,16 +302,9 @@ class Bridge {
 
         let backgroundDuration =
             backgroundEnteredAt.map { Date().timeIntervalSince($0) } ?? 0
-        shouldRecreateWebViewOnBridgeAccept = backgroundDuration >= longSleepThreshold
-        deferURLLoadsUntilWebViewRecreated = shouldRecreateWebViewOnBridgeAccept
         backgroundEnteredAt = nil
-
-        if shouldRecreateWebViewOnBridgeAccept {
-            lifecycleLogger.info("event=long_background_webview_recreate")
-            print("Bridge: long background detected (\(backgroundDuration)s) — escalating to WebView recreation after bridge accept")
-        } else {
-            lifecycleLogger.info("event=short_background_reconnect")
-        }
+        lifecycleLogger.info("event=foreground_same_webview_reconnect")
+        print("Bridge: resuming after \(backgroundDuration)s; trying the existing WebView first")
 
         isReinitializing = true
         pendingReconnectOnBridgeAccept = true
@@ -351,7 +345,7 @@ class Bridge {
                 generation: generation,
                 webView: target
             ) { [weak self] in
-                self?.forceReconnect()
+                self?.liveViewRecoveryDidTimeout(generation: generation)
             }
         }
     }
@@ -363,71 +357,54 @@ class Bridge {
         webView: WKWebView,
         onFailure: @escaping () -> Void
     ) {
-        let deadline = Date().addingTimeInterval(timeout)
+        liveViewVerification?.cancel()
+        liveViewVerification = Task { @MainActor [weak self, weak webView] in
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(timeout))
+            while !Task.isCancelled {
+                guard let self, let webView,
+                      self.canVerifyLiveView(generation: generation, webView: webView) else { return }
 
-        verifyLiveViewConnection(
-            generation: generation,
-            webView: webView,
-            deadline: deadline,
-            reason: reason,
-            onFailure: onFailure
-        )
-    }
+                let result = try? await webView.evaluateJavaScript("""
+                    !!(
+                        window.liveSocket &&
+                        (typeof window.liveSocket.isConnected !== 'function' || window.liveSocket.isConnected()) &&
+                        window.__bridgeRecoveryVerified === true &&
+                        window.liveSocket.main &&
+                        typeof window.liveSocket.main.isConnected === 'function' &&
+                        window.liveSocket.main.isConnected()
+                    )
+                """)
+                guard !Task.isCancelled,
+                      self.canVerifyLiveView(generation: generation, webView: webView) else { return }
 
-    private func verifyLiveViewConnection(
-        generation: UUID,
-        webView target: WKWebView,
-        deadline: Date,
-        reason: String,
-        onFailure: @escaping () -> Void
-    ) {
-        let webViewID = ObjectIdentifier(target)
-        guard recoveryGate.accepts(generation, webViewID: webViewID), !appWasSuspended,
-              isCurrentWebView(target) else { return }
-
-        webview?.evaluateJavaScript("""
-            !!(
-                window.liveSocket &&
-                window.__bridgeRecoveryVerified === true &&
-                window.liveSocket.main &&
-                typeof window.liveSocket.main.isConnected === 'function' &&
-                window.liveSocket.main.isConnected()
-            )
-        """) { [weak self] result, error in
-            guard let self = self else { return }
-            guard self.recoveryGate.accepts(generation, webViewID: webViewID),
-                  !self.appWasSuspended, self.isCurrentWebView(target) else { return }
-
-            if let connected = result as? Bool, connected, error == nil {
-                self.isReconnectAttemptInProgress = false
-                self.isForceReconnectInProgress = false
-                DesktopStartupTimeline.mark(.liveviewChannelJoined)
-                print("Bridge: LiveView channel joined (\(reason))")
-                DispatchQueue.main.async { [weak self] in
-                    self?.webViewRecoverySucceeded?()
+                if let connected = result as? Bool, connected {
+                    self.isReconnectAttemptInProgress = false
+                    self.isForceReconnectInProgress = false
+                    DesktopStartupTimeline.mark(.liveviewChannelJoined)
+                    print("Bridge: LiveView channel joined (\(reason))")
+                    self.webViewRecoverySucceeded?()
+                    return
                 }
-                return
-            }
 
-            guard Date() < deadline else {
-                self.lifecycleLogger.error("event=liveview_reconnect_timeout")
-                print("Bridge: LiveView channel did not join (\(reason)); forcing reconnect")
-                self.isReconnectAttemptInProgress = false
-                self.isForceReconnectInProgress = false
-                onFailure()
-                return
-            }
+                guard clock.now < deadline else {
+                    self.lifecycleLogger.error("event=liveview_reconnect_timeout")
+                    onFailure()
+                    return
+                }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.verifyLiveViewConnection(
-                    generation: generation,
-                    webView: target,
-                    deadline: deadline,
-                    reason: reason,
-                    onFailure: onFailure
-                )
+                do {
+                    try await Task.sleep(for: .milliseconds(500))
+                } catch {
+                    return
+                }
             }
         }
+    }
+
+    private func canVerifyLiveView(generation: UUID, webView: WKWebView) -> Bool {
+        recoveryGate.accepts(generation, webViewID: ObjectIdentifier(webView)) &&
+            !appWasSuspended && isCurrentWebView(webView)
     }
 
     /// Wait for WebView recreation or reload to finish before starting recovery.
@@ -453,7 +430,7 @@ class Bridge {
                 generation: generation,
                 webView: target
             ) { [weak self] in
-                self?.forceReconnect()
+                self?.liveViewRecoveryDidTimeout(generation: generation)
             }
         }
     }
@@ -621,17 +598,30 @@ class Bridge {
         print("Bridge: reconnecting via \(url)")
         let jsGeneration = generation.uuidString
         controller.evaluateJavaScript("""
-            var attemptToken = '\(jsGeneration)';
-            window.__bridgeRecoveryAttempt = attemptToken;
-            window.__bridgeSuspended = false;
-            window.__bridgeRecoveryVerified = false;
             (function reconnectLiveView() {
+                // Keep this token in the closure. A global var lets old callbacks
+                // adopt the token of a newer foreground attempt.
+                var attemptToken = '\(jsGeneration)';
+                if (window.__bridgeCancelRecovery) window.__bridgeCancelRecovery();
+                window.__bridgeRecoveryAttempt = attemptToken;
+                window.__bridgeSuspended = false;
+                window.__bridgeRecoveryVerified = false;
                 var attempt = 0;
                 var maxAttempts = 60;
                 var requestTimeoutMs = 1000;
                 var retryDelayMs = 250;
                 var recoveryDeadline = Date.now() + 15000;
                 var didNotifyTimeout = false;
+                var retryTimer;
+                var requestTimer;
+                var pendingRequest;
+                window.__bridgeCancelRecovery = function() {
+                    window.__bridgeRecoveryAttempt = null;
+                    clearTimeout(retryTimer);
+                    clearTimeout(requestTimer);
+                    if (pendingRequest) pendingRequest.abort();
+                    window.__bridgeCancelRecovery = null;
+                };
 
                 function isCurrentAttempt() {
                     return !window.__bridgeSuspended &&
@@ -653,12 +643,13 @@ class Bridge {
                         return;
                     }
 
-                    setTimeout(checkServer, retryDelayMs);
+                    retryTimer = setTimeout(checkServer, retryDelayMs);
                 }
 
                 function isLiveViewConnected() {
                     return !!(
                         window.liveSocket &&
+                        (typeof window.liveSocket.isConnected !== 'function' || window.liveSocket.isConnected()) &&
                         window.liveSocket.main &&
                         typeof window.liveSocket.main.isConnected === 'function' &&
                         window.liveSocket.main.isConnected()
@@ -677,7 +668,7 @@ class Bridge {
                         return;
                     }
 
-                    setTimeout(waitForLiveViewJoin, retryDelayMs);
+                    retryTimer = setTimeout(waitForLiveViewJoin, retryDelayMs);
                 }
 
                 function connectLiveView() {
@@ -686,6 +677,10 @@ class Bridge {
                     // Phoenix still has the closing connection assigned to the socket.
                     window.liveSocket.disconnect(function() {
                         if (!isCurrentAttempt()) return;
+                        if (Date.now() >= recoveryDeadline) {
+                            notifyTimeout();
+                            return;
+                        }
                         window.liveSocket.connect();
                         waitForLiveViewJoin();
                     });
@@ -703,18 +698,19 @@ class Bridge {
                         return;
                     }
 
-                    var controller = new AbortController();
-                    var timer = setTimeout(function() {
-                        controller.abort();
+                    pendingRequest = new AbortController();
+                    requestTimer = setTimeout(function() {
+                        pendingRequest.abort();
                     }, requestTimeoutMs);
 
                     fetch('\(url.absoluteString)', {
                         method: 'HEAD',
                         cache: 'no-store',
-                        signal: controller.signal
+                        signal: pendingRequest.signal
                     })
                         .then(function(response) {
-                            clearTimeout(timer);
+                            clearTimeout(requestTimer);
+                            pendingRequest = null;
                             if (!isCurrentAttempt()) return;
                             if (!response.ok) {
                                 scheduleRetry();
@@ -724,12 +720,19 @@ class Bridge {
                             connectLiveView();
                         })
                         .catch(function() {
-                            clearTimeout(timer);
+                            clearTimeout(requestTimer);
+                            pendingRequest = null;
                             if (!isCurrentAttempt()) return;
                             scheduleRetry();
                         });
                 }
 
+                // A transient inactive state or a successful automatic reconnect
+                // must not tear down a joined channel.
+                if (isLiveViewConnected()) {
+                    window.__bridgeRecoveryVerified = true;
+                    return;
+                }
                 checkServer();
             })();
         """) { [weak self] _, error in
@@ -761,7 +764,19 @@ class Bridge {
         guard let sourceWebView = sourceWebView,
               UUID(uuidString: generationID) == recoveryGate.generation,
               isCurrentWebView(sourceWebView), !appWasSuspended else { return }
-        forceReconnect()
+        liveViewRecoveryDidTimeout(generation: recoveryGate.generation)
+    }
+
+    private func liveViewRecoveryDidTimeout(generation: UUID) {
+        guard recoveryGate.accepts(generation), !appWasSuspended else { return }
+
+        liveViewVerification?.cancel()
+        cancelWebViewRecoveryScript()
+        if isForceReconnectInProgress {
+            finishRecoveryFailure("LiveView did not rejoin after recovery", generation: generation)
+        } else {
+            forceReconnect()
+        }
     }
 
     private func forceReconnect(generation: UUID) {
@@ -777,8 +792,8 @@ class Bridge {
         isReinitializing = false
         isForceReconnectInProgress = true
         pendingReconnectOnBridgeAccept = false
-        shouldRecreateWebViewOnBridgeAccept = false
-        deferURLLoadsUntilWebViewRecreated = false
+        liveViewVerification?.cancel()
+        cancelWebViewRecoveryScript()
 
         if let currentURL = currentWebViewURL() {
             lastURL = currentURL
@@ -978,46 +993,7 @@ class Bridge {
                 guard let self = self, self.listenerGeneration == candidate,
                       self.recoveryGate.accepts(generation), !self.appWasSuspended else { return }
                 self.isReinitializing = false
-                if self.shouldRecreateWebViewOnBridgeAccept {
-                    self.shouldRecreateWebViewOnBridgeAccept = false
-                    self.appWasSuspended = false
-                    self.isReconnectAttemptInProgress = true
-                    self.isForceReconnectInProgress = false
-                    self.deferURLLoadsUntilWebViewRecreated = false
-                    self.disconnectWebSocketInWebView()
-                    guard let url = self.currentWebViewURL() else {
-                        self.finishRecoveryFailure("No URL is available after bridge accept", generation: generation)
-                        return
-                    }
-
-                    guard let webViewID = self.currentWebViewID() else {
-                        self.finishRecoveryFailure("No WebView is available after bridge accept", generation: generation)
-                        return
-                    }
-
-                    print("Bridge: long-sleep recovery — waiting for HTTP endpoint before recreating WebView")
-                    self.waitForEndpointReady(
-                        at: url,
-                        generation: generation,
-                        webViewID: webViewID,
-                        deadline: Date().addingTimeInterval(15)
-                    ) { [weak self] isReady in
-                        guard let self = self else { return }
-                        guard self.listenerGeneration == candidate,
-                              self.recoveryGate.accepts(generation, webViewID: webViewID),
-                              !self.appWasSuspended else { return }
-
-                        guard isReady else {
-                            self.finishRecoveryFailure("HTTP endpoint did not become ready", generation: generation)
-                            return
-                        }
-
-                        self.lifecycleLogger.info("event=long_background_http_ready")
-                        self.queueWebViewRecreation(reason: "bridge-accept-long-sleep", generation: generation)
-                    }
-                } else {
-                    self.attemptReconnectWithFallback(reason: "bridge-accept")
-                }
+                self.attemptReconnectWithFallback(reason: "bridge-accept")
             }
         }
     }

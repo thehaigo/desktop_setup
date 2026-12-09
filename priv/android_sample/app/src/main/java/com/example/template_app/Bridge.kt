@@ -39,7 +39,8 @@ class Bridge(
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private val server = ServerSocket(0)
-    private var lastURL = String()
+    @Volatile private var lastURL = String()
+    private val recovery = LiveViewRecovery(activity)
     private val assets = applicationContext.assets.list("") ?: emptyArray()
     private val writerLock = ReentrantLock()
 
@@ -206,6 +207,7 @@ class Bridge(
 
     @SuppressLint("SetJavaScriptEnabled")
     fun setWebView(_webview: WebView) {
+        if (webview !== _webview) recovery.detach(webview, lastURL)
         webview = _webview
 
         val settings = webview.settings
@@ -331,55 +333,12 @@ class Bridge(
         return server.localPort
     }
 
-    /**
-     * Disconnect LiveView WebSocket before going to background.
-     * Prevents LiveView JS from attempting reconnections while
-     * Android has the app in the background with throttled networking.
-     */
-    fun suspendWebSocket() {
-        Log.d("Bridge", "Suspending LiveView WebSocket")
-        webview.post {
-            webview.evaluateJavascript("""
-                (function() {
-                    if (window.__bridgeSuspended) return;
-                    window.__bridgeSuspended = true;
-                    if (window.liveSocket) {
-                        window.liveSocket.disconnect();
-                    }
-                })();
-            """.trimIndent(), null)
-        }
-    }
+    fun suspendWebSocket() = recovery.suspend(webview, lastURL)
 
-    /**
-     * Reconnect LiveView WebSocket after returning to foreground.
-     * Polls the Phoenix HTTP server until it responds, then triggers
-     * liveSocket.connect() to avoid "reconnect" / "something went wrong" flashes.
-     */
-    fun reconnectWebSocket() {
-        if (lastURL.isBlank()) {
-            Log.d("Bridge", "No URL to reconnect to")
-            return
-        }
-        Log.d("Bridge", "Triggering LiveView WebSocket reconnect")
-        webview.post {
-            webview.evaluateJavascript("""
-                (function() {
-                    window.__bridgeSuspended = false;
-                    (function reconnectLiveView() {
-                        fetch('$lastURL', {method: 'HEAD', cache: 'no-store'})
-                            .then(function() {
-                                if (window.liveSocket) {
-                                    window.liveSocket.connect();
-                                }
-                            })
-                            .catch(function() {
-                                setTimeout(reconnectLiveView, 200);
-                            });
-                    })();
-                })();
-            """.trimIndent(), null)
-        }
+    fun reconnectWebSocket() = recovery.resume(webview, lastURL)
+
+    fun onMainFrameNavigation(view: WebView) {
+        if (view === webview) recovery.detach(view, lastURL)
     }
 
     private fun handle(reader : DataInputStream, writer : DataOutputStream) {
@@ -445,6 +404,7 @@ class Bridge(
     }
 
     fun dispose() {
+        recovery.dispose(webview, lastURL)
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
         try {

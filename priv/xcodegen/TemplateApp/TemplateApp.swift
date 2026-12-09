@@ -23,9 +23,6 @@ struct TemplateApp: App {
             switch phase {
             case .inactive:
                 print(".inactive")
-                if let bridge = Bridge.instance {
-                    bridge.suspendWebSocket()
-                }
             case .background:
                 print(".background")
                 if let bridge = Bridge.instance {

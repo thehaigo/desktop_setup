@@ -31,8 +31,7 @@ defmodule DesktopSetup.IosTemplateTest do
     assert template =~ "event=webview_load_requested"
     assert template =~ "DesktopStartupTimeline.mark(.endpointURLReceived)"
     assert template =~ "event=foreground_reinit"
-    assert template =~ "event=short_background_reconnect"
-    assert template =~ "event=long_background_webview_recreate"
+    assert template =~ "event=foreground_same_webview_reconnect"
     assert template =~ "event=bridge_connection_accepted"
     assert template =~ "window.liveSocket.main.isConnected()"
     assert template =~ "window.liveSocket.disconnect(function()"
@@ -46,7 +45,6 @@ defmodule DesktopSetup.IosTemplateTest do
 
     assert template =~ "recoveryGate.invalidate()"
     assert template =~ "window.__bridgeRecoveryAttempt === attemptToken"
-    assert template =~ "generation: generation,\n                    webViewID: webViewID"
     assert template =~ "webview_recovery_navigation_retry"
     assert template =~ "webview_recovery_navigation_timeout"
     assert template =~ "webview_recovery_failed"
@@ -58,24 +56,23 @@ defmodule DesktopSetup.IosTemplateTest do
     assert template =~ "DesktopStartupTimeline.mark(.httpEndpointReady)"
     assert template =~ "waitForEndpointReady"
     assert template =~ "event=force_reconnect_started"
+  end
 
-    long_sleep_recovery =
-      template
-      |> String.split("if self.shouldRecreateWebViewOnBridgeAccept {", parts: 2)
-      |> List.last()
-      |> String.split("} else {", parts: 2)
-      |> hd()
+  test "foreground recovery keeps the same WebView and cancels stale checks" do
+    root = :desktop_setup |> :code.priv_dir() |> to_string() |> Path.join("xcodegen/TemplateApp")
+    app = root |> Path.join("TemplateApp.swift") |> File.read!()
+    bridge = root |> Path.join("Bridge.swift") |> File.read!()
+    [_, inactive] = String.split(app, "case .inactive:", parts: 2)
 
-    assert {resumed_index, _resume_length} =
-             :binary.match(long_sleep_recovery, "self.appWasSuspended = false")
-
-    assert {verification_index, _verification_length} =
-             :binary.match(
-               long_sleep_recovery,
-               "queueWebViewRecreation(reason: \"bridge-accept-long-sleep\", generation: generation)"
-             )
-
-    assert resumed_index < verification_index
+    refute inactive |> String.split("case .background:") |> hd() =~ "suspendWebSocket"
+    assert inactive =~ "bridge.suspendForBackground()"
+    assert bridge =~ "guard appWasSuspended else { return }"
+    assert bridge =~ ~s|self.attemptReconnectWithFallback(reason: "bridge-accept")|
+    refute bridge =~ "shouldRecreateWebViewOnBridgeAccept"
+    assert bridge =~ "liveViewVerification?.cancel()"
+    assert bridge =~ "window.__bridgeCancelRecovery()"
+    assert bridge =~ "Task { @MainActor"
+    assert bridge =~ "canVerifyLiveView(generation: generation, webView: webView)"
   end
 
   test "recovery starts after the WebView navigation finishes" do

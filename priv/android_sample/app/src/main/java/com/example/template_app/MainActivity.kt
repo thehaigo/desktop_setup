@@ -1,5 +1,6 @@
 package com.example.template_app
 
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.View
@@ -40,6 +41,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                bridge.onMainFrameNavigation(view)
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 if (webView.visibility != View.VISIBLE) {
                     webView.visibility = View.VISIBLE
