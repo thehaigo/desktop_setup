@@ -21,8 +21,12 @@ defmodule Mix.Tasks.Desktop.New do
   def run(args), do: run_with_adapters(args, task_adapters())
 
   @doc false
-  def run_with_adapters(args, adapters) when is_list(args) and is_map(adapters) do
-    case execute(args, adapters) do
+  def run_from_archive(args, tooling_tag), do: run_with_adapters(args, %{}, tooling_tag)
+
+  @doc false
+  def run_with_adapters(args, adapters, tooling_tag \\ nil)
+      when is_list(args) and is_map(adapters) do
+    case execute(args, adapters, tooling_tag) do
       {:ok, plan} ->
         report_created(plan)
         :ok
@@ -33,10 +37,11 @@ defmodule Mix.Tasks.Desktop.New do
   end
 
   @doc false
-  def execute(args, adapters \\ %{})
+  def execute(args, adapters \\ %{}, tooling_tag \\ nil)
 
-  def execute(args, adapters) when is_list(args) and is_map(adapters) do
+  def execute(args, adapters, tooling_tag) when is_list(args) and is_map(adapters) do
     with {:ok, plan} <- New.plan(args),
+         plan = Map.put(plan, :tooling_tag, tooling_tag),
          {:ok, mix_path} <- run_stage(:toolchain, adapters, &New.mix_executable/0, []),
          :ok <-
            run_stage(
@@ -71,7 +76,7 @@ defmodule Mix.Tasks.Desktop.New do
     _ -> {:error, stage_failure(:planning, 2, "Could not prepare the requested scaffold safely.")}
   end
 
-  def execute(_args, _adapters),
+  def execute(_args, _adapters, _tooling_tag),
     do:
       {:error, stage_failure(:arguments, 2, "Expected a path and supported generation options.")}
 
@@ -82,18 +87,23 @@ defmodule Mix.Tasks.Desktop.New do
       "Dependencies were not fetched. Next: cd #{plan.target_path} && mix deps.get && mix format"
     )
 
-    if plan.desktop_setup_path do
-      Mix.shell().info(
-        "The generated app uses the explicitly selected local desktop_setup checkout at #{plan.desktop_setup_path}."
-      )
-    else
-      Mix.shell().info(
-        "The default desktop_setup dependency uses public GitHub main; unpublished changes from this checkout are not available there yet."
-      )
+    cond do
+      plan.desktop_setup_path ->
+        Mix.shell().info(
+          "The generated app uses the explicitly selected local desktop_setup checkout at #{plan.desktop_setup_path}."
+        )
 
-      Mix.shell().info(
-        "To use the current local checkout in a new app, pass --desktop-setup-path /absolute/path/to/desktop_setup when running mix desktop.new."
-      )
+      plan.tooling_tag ->
+        Mix.shell().info("The generated app uses DesktopSetup tag #{plan.tooling_tag}.")
+
+      true ->
+        Mix.shell().info(
+          "The default desktop_setup dependency uses public GitHub main; unpublished changes from this checkout are not available there yet."
+        )
+
+        Mix.shell().info(
+          "To use the current local checkout in a new app, pass --desktop-setup-path /absolute/path/to/desktop_setup when running mix desktop.new."
+        )
     end
 
     if plan.os in [:ios, :both] do
@@ -355,7 +365,8 @@ defmodule Mix.Tasks.Desktop.New do
 
     case New.ensure_tooling_dependency(contents,
            desktop_setup_path: plan.desktop_setup_path,
-           target_path: plan.target_path
+           target_path: plan.target_path,
+           tooling_tag: plan.tooling_tag
          ) do
       {:ok, updated} -> File.write!(mix_path, updated)
       {:error, reason} -> raise reason

@@ -43,7 +43,14 @@ end
 
 ### Create a new ElixirDesktop app
 
-Run this from an existing Mix project where `desktop_setup` is available and the local `phx_new` archive is installed:
+The DesktopNew Mix archive lets you use `mix desktop.new` outside an existing
+Mix project. The published installation command will be
+`mix archive.install hex desktop_new`; until then, use the local build
+instructions in `../desktop_new/README.md` when the projects are checked out
+side by side.
+
+You can also run the generator from an existing Mix project where `desktop_setup`
+is available and the local `phx_new` archive is installed:
 
 ```bash
 mix desktop.new sample_app

@@ -322,7 +322,13 @@ defmodule DesktopSetup.New do
   defp tooling_dependency(options) do
     case {Keyword.get(options, :desktop_setup_path), Keyword.get(options, :target_path)} do
       {nil, _} ->
-        ~s({:desktop_setup, github: "thehaigo/desktop_setup", only: :dev, env: :dev})
+        tag =
+          case Keyword.get(options, :tooling_tag) do
+            nil -> ""
+            version_tag -> ", tag: #{inspect(version_tag)}"
+          end
+
+        ~s({:desktop_setup, github: "thehaigo/desktop_setup"#{tag}, only: :dev, env: :dev})
 
       {source_path, target_path} when is_binary(source_path) and is_binary(target_path) ->
         relative_path = relative_path_from(target_path, source_path)

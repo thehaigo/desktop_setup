@@ -394,6 +394,19 @@ defmodule DesktopSetup.NewTest do
     assert {:ok, ^updated} = New.ensure_tooling_dependency(updated)
   end
 
+  test "pins the generated project's development dependency to the archive's tooling tag" do
+    assert {:ok, updated} =
+             New.ensure_tooling_dependency(
+               "defp deps do\n  [\n  ]\nend\n",
+               tooling_tag: "desktop_setup-v0.2.0"
+             )
+
+    assert {:ok, _ast} = Code.string_to_quoted(updated)
+
+    assert updated =~
+             ~s({:desktop_setup, github: "thehaigo/desktop_setup", tag: "desktop_setup-v0.2.0", only: :dev, env: :dev})
+  end
+
   test "uses a relative path dependency only when a local checkout was selected" do
     root = DesktopSetup.Test.TempDir.create!("desktop-new-local")
     target_root = DesktopSetup.Test.TempDir.create!("desktop-new-target")
