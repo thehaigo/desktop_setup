@@ -19,7 +19,7 @@ defmodule Mix.Tasks.Mobile.Doctor do
 
   @shortdoc "Check development environment for elixir-mobile"
 
-  @erlang_version "28.3.1"
+  @erlang_version "28.5.0.9"
   @elixir_version "1.19.5-otp-28"
 
   # ── Entry Point ──────────────────────────────────────────────────

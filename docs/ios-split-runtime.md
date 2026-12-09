@@ -38,7 +38,7 @@ The supplied manifest must match the selected profile.
 
 The selector checks the manifest layout, profile, OpenSSL version and the
 digest and size of every expected artifact before writing. The consumer
-accepts stable OpenSSL 3.5 releases from 3.5.9 onward; the producer pins
+accepts stable OpenSSL 3.5 releases from 3.5.10 onward; the producer pins
 the source version used for each build. It installs under
 `desktop-split-runtime/<manifest SHA-256>/` inside the existing native
 directory. Repeating a selection verifies the already staged files. It does

@@ -33,6 +33,14 @@ defmodule MobileSetup.SetupAssetsTest do
     assert "ios" == File.read!(ios.cache_path)
   end
 
+  test "accepts the rebuilt universal iOS simulator archive name", %{root: root} do
+    path = "liberlang.xcframework/ios-arm64_x86_64-simulator/simulator-liberlang.a"
+    configured(root, [asset("ios", path, "universal")])
+
+    assert {:ok, [%{path: ^path}]} =
+             SetupAssets.prepare(root, "assets.json", :ios, fake("universal"))
+  end
+
   test "refetches damaged cache and never promotes corrupt or partial download", %{root: root} do
     configured(root, [asset("android", @android, "good")])
     assert {:ok, [first]} = SetupAssets.prepare(root, "assets.json", :android, fake("good"))

@@ -12,9 +12,16 @@ This version uses the `mobile.*` Mix tasks and the `:mobile_setup` development d
 ### Common
 
 ```bash
-mise install erlang@28.3.1
+mise install erlang@28.5.0.9
 mise install elixir@1.19.5-otp-28
 ```
+
+The default combined runtime was rebuilt from OTP 28.5.0.9 (ERTS 16.4.0.8)
+and OpenSSL 3.5.10. For Android, use a manifest from the matching runtime build
+with the staging and preflight commands below. Already generated apps do not
+automatically pick up the new native binaries. Update the Erlang pin in their
+native .tool-versions and replace or restage the matching runtime before
+rebuilding; do not pair the new archive with a release built for the old ERTS.
 
 ### iOS
 

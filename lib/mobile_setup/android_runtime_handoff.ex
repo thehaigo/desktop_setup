@@ -521,7 +521,7 @@ defmodule MobileSetup.AndroidRuntimeHandoff do
       entries
       |> Enum.map(&elem(&1, 0))
       |> Enum.flat_map(fn name ->
-        case Regex.run(~r/\Aerts-([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:\/|\z)/, name,
+        case Regex.run(~r/\Aerts-([0-9]+(?:\.[0-9]+){1,3})(?:\/|\z)/, name,
                capture: :all_but_first
              ) do
           [version] -> [version]

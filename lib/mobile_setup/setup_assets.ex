@@ -11,6 +11,7 @@ defmodule MobileSetup.SetupAssets do
     liberlang.xcframework/ios-arm64/liberlang.a
     liberlang.xcframework/ios-arm64_armv7/34-liberlang.a
     liberlang.xcframework/ios-arm64_x86_64-simulator/2-liberlang.a
+    liberlang.xcframework/ios-arm64_x86_64-simulator/simulator-liberlang.a
   )
   @android_files Enum.flat_map(@abi, fn abi ->
                    [

@@ -31,6 +31,21 @@ defmodule MobileSetup.AndroidRuntimeHandoffTest do
     assert File.read!(fixture.legacy_asset) == "user-owned legacy NIF asset"
   end
 
+  test "stages a four-part patched ERTS and matches the complete release version" do
+    fixture = fixture!(:sqlite, nil, "16.4.0.8")
+    on_exit(fn -> File.rm_rf!(fixture.root) end)
+
+    assert {:ok, _stage_id} = stage(fixture)
+
+    assert {:ok, %{erts_version: "16.4.0.8"}} =
+             AndroidRuntimeHandoff.preflight(fixture.root, fixture.release_archive)
+
+    write_release_archive!(fixture.release_archive, "16.4.0.9", "28", @elixir)
+
+    assert {:error, :release_runtime_mismatch} =
+             AndroidRuntimeHandoff.preflight(fixture.root, fixture.release_archive)
+  end
+
   test "stages Turso with an arm64 checksum-backed static NIF embedded in liberlang.a" do
     fixture = fixture!(:turso)
     on_exit(fn -> File.rm_rf!(fixture.root) end)
@@ -314,7 +329,7 @@ defmodule MobileSetup.AndroidRuntimeHandoffTest do
     }
   end
 
-  defp fixture!(profile, existing_root \\ nil) do
+  defp fixture!(profile, existing_root \\ nil, erts \\ @erts) do
     root = existing_root || MobileSetup.Test.TempDir.create!("android-runtime-handoff")
     source_root = Path.join(root, "runtime-source-#{profile}")
     android_root = Path.join(root, "native/android")
@@ -339,7 +354,7 @@ defmodule MobileSetup.AndroidRuntimeHandoffTest do
     runtime_path = Path.join(source_root, "arm64-v8a-runtime.zip")
     nif_path = Path.join(source_root, "arm64-v8a-nif-exqlite.zip")
     File.write!(static_path, "!<arch>\nfixture arm64 static runtime")
-    write_runtime_archive!(runtime_path, @abi, @erts)
+    write_runtime_archive!(runtime_path, @abi, erts)
 
     base_artifacts = [
       artifact("liberlang.a", static_path, "liberlang_static", "built_this_run"),
@@ -404,7 +419,7 @@ defmodule MobileSetup.AndroidRuntimeHandoffTest do
       "context.target.0.id" => "arm64",
       "context.target.0.abi" => @abi,
       "context.target.0.api" => "26",
-      "context.target.0.erts_version" => @erts
+      "context.target.0.erts_version" => erts
     }
 
     fields =
@@ -451,7 +466,7 @@ defmodule MobileSetup.AndroidRuntimeHandoffTest do
     File.write!(manifest_path, encode_manifest(manifest))
 
     release_archive = Path.join(root, "app-#{profile}.zip")
-    write_release_archive!(release_archive, @erts, "28", @elixir)
+    write_release_archive!(release_archive, erts, "28", @elixir)
 
     %{
       root: root,

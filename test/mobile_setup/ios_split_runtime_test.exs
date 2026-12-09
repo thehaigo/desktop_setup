@@ -150,12 +150,12 @@ defmodule MobileSetup.IosSplitRuntimeTest do
     manifest = package(root, "none")
     base = File.read!(manifest)
 
-    for version <- ~w(3.5.9 3.5.10) do
+    for version <- ~w(3.5.10 3.5.11) do
       File.write!(
         manifest,
         String.replace(
           base,
-          "context.openssl.version=3.5.9",
+          "context.openssl.version=3.5.10",
           "context.openssl.version=#{version}"
         )
       )
@@ -163,12 +163,12 @@ defmodule MobileSetup.IosSplitRuntimeTest do
       assert {:ok, _} = IosSplitRuntime.stage(manifest, destination, "none")
     end
 
-    for version <- ~w(3.5.8 3.0.18 3.6.0 3.5.10-rc.1 invalid) do
+    for version <- ~w(3.5.8 3.5.9 3.0.18 3.6.0 3.5.10-rc.1 invalid) do
       File.write!(
         manifest,
         String.replace(
           base,
-          "context.openssl.version=3.5.9",
+          "context.openssl.version=3.5.10",
           "context.openssl.version=#{version}"
         )
       )
@@ -237,7 +237,7 @@ defmodule MobileSetup.IosSplitRuntimeTest do
           "schema_version=1",
           "platform=ios",
           "context.runtime_layout=split",
-          "context.openssl.version=3.5.9",
+          "context.openssl.version=3.5.10",
           "context.nif.profile=#{profile}"
           | entries
         ],

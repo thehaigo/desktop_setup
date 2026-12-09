@@ -90,7 +90,7 @@ defmodule MobileSetup.IosSplitRuntime do
 
   defp supported_openssl?(version) when is_binary(version) do
     case Version.parse(version) do
-      {:ok, %Version{major: 3, minor: 5, patch: patch, pre: [], build: nil}} when patch >= 9 ->
+      {:ok, %Version{major: 3, minor: 5, patch: patch, pre: [], build: nil}} when patch >= 10 ->
         true
 
       _ ->
