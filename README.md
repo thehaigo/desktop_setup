@@ -179,6 +179,9 @@ cd native/android
 ./app/run_mix
 ```
 
+To fetch pinned native runtime files instead of copying them by hand, see
+[runtime downloads during developer setup](docs/setup-assets.md).
+
 ### Startup runtime tuning (iOS and Android)
 
 Newly generated native projects include `desktop_runtime.conf` in the app bundle/APK. Leave its example keys commented to keep the existing native `erl_start` arguments unchanged. The initial allowlist accepts `normal_schedulers` and `dirty_cpu_schedulers` (1–16), plus `normal_busywait` and `dirty_cpu_busywait` (`none`, `very_short`, `short`, `medium`, `long`, or `very_long`). The native launcher validates the complete file before calling `erl_start`; unknown keys, duplicate keys, unsupported values, files over 4 KiB, and lines over 256 bytes stop startup with a configuration error. The launchers call OTP's C `erl_start` entry point directly and insert the native option form before the existing `--` boundary. These settings do not alter `runtime.exs`, Phoenix configuration, or the packaged release. See the [OTP 28 emulator options reference](https://www.erlang.org/docs/28/apps/erts/erl_cmd.html) for the `erl` wrapper syntax and the [OTP 28.3.1 native startup parser](https://github.com/erlang/otp/blob/OTP-28.3.1/erts/emulator/beam/erl_init.c#L3626-L3650) for `erl_start` parsing.

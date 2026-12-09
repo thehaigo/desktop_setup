@@ -2,7 +2,7 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
   @moduledoc "Installer Mix task for ElixirDesktop: `mix desktop.setup.ios`"
   use Mix.Task
 
-  alias DesktopSetup.IosScaffold
+  alias DesktopSetup.{IosScaffold, SetupAssets}
 
   @requirements ["app.config"]
 
@@ -10,7 +10,12 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
   def run(args) do
     {parsed_args, positional, invalid} =
       OptionParser.parse(args,
-        strict: [host_project_config: :string, task_settings: :string, scaffold_only: :boolean]
+        strict: [
+          host_project_config: :string,
+          task_settings: :string,
+          scaffold_only: :boolean,
+          assets_manifest: :string
+        ]
       )
 
     if positional != [] or invalid != [] do
@@ -21,12 +26,23 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
     Owl.IO.puts([Owl.Data.tag("* generating ", :green), "iOS project files"])
     host_project_config = DesktopSetup.Util.get_host_project_config(parsed_args)
     native_project_path = Path.join(host_project_config.native_path, "ios")
+    manifest = parsed_args[:assets_manifest]
+
+    if manifest && DesktopSetup.TursoScaffold.turso_profile?(host_project_config.current_path) do
+      Mix.raise("Use the verified Turso runtime staging workflow instead of --assets-manifest.")
+    end
+
+    assets = SetupAssets.prepare!(host_project_config.current_path, manifest, :ios)
+
+    if assets != [] and File.exists?(native_project_path) do
+      SetupAssets.materialize!(native_project_path, assets)
+    end
 
     cond do
       not File.exists?(native_project_path) ->
         if not scaffold_only, do: desktop_install_config() |> prompt_task_settings()
         make_native_project_dir(host_project_config)
-        copy_xcodegen_files(host_project_config)
+        copy_xcodegen_files(host_project_config, assets)
         prepare_source_files(host_project_config)
         rename_sources_directory(host_project_config)
 
@@ -43,14 +59,14 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
         end
 
       scaffold_only ->
-        IO.puts("Existing native/ios directory left unchanged in scaffold-only mode.")
+        IO.puts("Existing native/ios scaffold left in place in scaffold-only mode.")
 
       IosScaffold.marker?(native_project_path) ->
         resume_owned_scaffold!(host_project_config, native_project_path)
 
       true ->
         IO.puts(
-          "Existing iOS directory has no desktop_setup scaffold marker; leaving it unchanged."
+          "Existing iOS directory has no desktop_setup scaffold marker; skipping scaffold generation."
         )
     end
 
@@ -213,12 +229,13 @@ defmodule Mix.Tasks.Desktop.Setup.Ios do
     |> File.mkdir_p()
   end
 
-  defp copy_xcodegen_files(%{native_path: native_path, current_path: current_path}) do
+  defp copy_xcodegen_files(%{native_path: native_path, current_path: current_path}, assets) do
     priv_dir = :code.priv_dir(:desktop_setup)
     native_project_dir = Path.join(native_path, "ios")
     xcodegen_path = Path.join(priv_dir, "xcodegen")
 
-    File.cp_r!(xcodegen_path, native_project_dir)
+    SetupAssets.copy_template!(xcodegen_path, native_project_dir, assets)
+    SetupAssets.materialize!(native_project_dir, assets)
     DesktopSetup.RuntimeConfig.copy_ios_files!(native_project_dir)
 
     if DesktopSetup.TursoScaffold.turso_profile?(current_path) do

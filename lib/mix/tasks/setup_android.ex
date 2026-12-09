@@ -2,26 +2,45 @@ defmodule Mix.Tasks.Desktop.Setup.Android do
   @moduledoc "Installer Mix task for ElixirDesktop: `mix desktop.setup.android`"
   use Mix.Task
 
+  alias DesktopSetup.SetupAssets
+
   @requirements ["app.config"]
 
   @shortdoc "Setup ElixirDesktop for Android."
   def run(args) do
-    {parsed_args, _, _} =
-      OptionParser.parse(args, strict: [host_project_config: :string, task_settings: :string])
+    {parsed_args, positional, invalid} =
+      OptionParser.parse(args,
+        strict: [host_project_config: :string, task_settings: :string, assets_manifest: :string]
+      )
+
+    if positional != [] or invalid != [] do
+      Mix.raise("Unsupported desktop.setup.android arguments.")
+    end
 
     host_project_config = DesktopSetup.Util.get_host_project_config(parsed_args)
+    native_project_path = Path.join(host_project_config.native_path, "android")
+    manifest = parsed_args[:assets_manifest]
 
     case DesktopSetup.AndroidNifAssets.read_profile(host_project_config.current_path) do
       {:ok, nif_profile} ->
         Owl.IO.puts([Owl.Data.tag("* generating ", :green), "Android project files"])
 
-        if !File.exists?(host_project_config.native_path <> "/android") do
+        if manifest && nif_profile == :turso_ex do
+          Mix.raise(
+            "Use the verified Turso runtime staging workflow instead of --assets-manifest."
+          )
+        end
+
+        assets = SetupAssets.prepare!(host_project_config.current_path, manifest, :android)
+
+        if !File.exists?(native_project_path) do
           make_native_project_dir(host_project_config)
-          copy_android_files(host_project_config, nif_profile)
+          copy_android_files(host_project_config, nif_profile, assets)
           prepare_source_files(host_project_config)
           rename_sources_directory(host_project_config)
         else
-          IO.puts("Android Project already created, skipping...")
+          SetupAssets.materialize!(native_project_path, assets)
+          IO.puts("Android Project already created, skipping scaffold generation.")
         end
 
         :ok
@@ -37,12 +56,13 @@ defmodule Mix.Tasks.Desktop.Setup.Android do
     |> File.mkdir_p()
   end
 
-  defp copy_android_files(%{native_path: native_path}, nif_profile) do
+  defp copy_android_files(%{native_path: native_path}, nif_profile, assets) do
     priv_dir = :code.priv_dir(:desktop_setup)
     native_project_dir = Path.join(native_path, "android")
     android_sample_path = Path.join(priv_dir, "android_sample")
 
-    File.cp_r!(android_sample_path, native_project_dir)
+    SetupAssets.copy_template!(android_sample_path, native_project_dir, assets)
+    SetupAssets.materialize!(native_project_dir, assets)
     DesktopSetup.RuntimeConfig.copy_android_files!(native_project_dir)
 
     case DesktopSetup.AndroidNifAssets.apply_profile(nif_profile, native_project_dir) do
