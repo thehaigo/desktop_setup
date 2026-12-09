@@ -27,6 +27,14 @@ defmodule DesktopSetup.Devex.CommandRunner do
 
   def run(_, _), do: {:error, :unsupported}
 
+  def run_quiet(%{executable: executable, args: args, cwd: cwd}, timeout_seconds)
+      when is_binary(executable) and is_list(args) and is_binary(cwd) and
+             is_integer(timeout_seconds) and timeout_seconds > 0 do
+    run_internal(executable, args, cwd, timeout_seconds, :quiet)
+  end
+
+  def run_quiet(_, _), do: {:error, :unsupported}
+
   def run_capture(%{executable: executable, args: args, cwd: cwd}, timeout_seconds)
       when is_binary(executable) and is_list(args) and is_binary(cwd) and
              is_integer(timeout_seconds) and timeout_seconds > 0 do
@@ -184,6 +192,8 @@ defmodule DesktopSetup.Devex.CommandRunner do
     write_output(output)
     {:continue, captured_output}
   end
+
+  defp handle_output(_output, :quiet, captured_output), do: {:continue, captured_output}
 
   defp handle_output(output, :capture, captured_output),
     do: {:continue, captured_output <> output}

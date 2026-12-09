@@ -198,6 +198,125 @@ mix desktop.build --os both
 
 The task delegates to the generated platform `run_mix` scripts, writes a JSON result line to stdout, and sends build output to stderr. It checks that a new `app.zip` exists before reporting success, and restores the previous bundle if the command fails. `both` runs iOS and Android sequentially. The default timeout is 1800 seconds per platform; set `--timeout-seconds` to a value from 1 to 86400 to override it. This command creates the Elixir release bundle; it does not build/install the native shell or launch a device. The existing scripts may retrieve dependencies when required.
 
+### Local store deployment
+
+`mix desktop.deploy` selects an explicit app, OS and environment from a local
+`deploy.yml`. It can build a store binary without uploading it, or upload a
+previously built binary. There is no CI integration, automatic promotion,
+App Review submission, public release, or device installation in this task.
+Existing `desktop.build` and `desktop.run` are unchanged.
+
+Example `deploy.yml` (replace all IDs, URLs and paths with those configured by
+your app):
+
+```yaml
+phone-ios-stg:
+  app_id: com.example.phone.stg
+  api_base_url: https://stg.example.com
+  xcode_project: native/ios/ExamplePhone.xcodeproj
+  scheme: ExamplePhoneStaging
+  export_options: native/ios/StoreExportOptions.plist
+phone-ios-prd:
+  app_id: com.example.phone
+  api_base_url: https://api.example.com
+  xcode_project: native/ios/ExamplePhone.xcodeproj
+  scheme: ExamplePhone
+  export_options: native/ios/StoreExportOptions.plist
+phone-android-stg:
+  app_id: com.example.phone.stg
+  api_base_url: https://stg.example.com
+  gradle_task: ":app:bundleStgRelease"
+  aab_path: native/android/app/build/outputs/bundle/stgRelease/app-stg-release.aab
+tablet-ios-stg:
+  app_id: com.example.tablet.stg
+  api_base_url: https://stg.example.com
+  xcode_project: native/ios/ExampleTablet.xcodeproj
+  scheme: ExampleTabletStaging
+  export_options: native/ios/StoreExportOptions.plist
+```
+
+Use the mapping-only format above: profile names are `APP-OS-ENV`, with
+lowercase app names (underscores allowed), `ios` or `android`, and
+`stg` or `prd`. Two-space indentation, full-line comments and simple
+single/double-quoted strings are supported. YAML aliases, sequences,
+interpolation, inline comments and unknown keys are not supported. Missing
+profiles are errors and no environment is selected by default. `stg` and
+`prd` for the same app/OS must use different app IDs. Keep certificates,
+passwords, signing keys and any private service configuration out of this file.
+
+**Build locally.** Use a dedicated fresh checkout or Git worktree per profile.
+The CLI pins each checkout to the profile and its inputs and uses a fresh
+output directory for each build. Do not build another profile manually in a
+pinned checkout; create a fresh one for a different profile or changed inputs.
+The marker `.desktop-deploy-profile` is local state and should not be
+committed. A persistent `.desktop-deploy-lock` after interruption needs manual
+cleanup only after confirming that the build has stopped. A failed build can
+leave partial output; use a new directory when repeating it. Move the previous
+Gradle AAB out of the native output path before retrying.
+
+```bash
+mix desktop.deploy --app phone --os ios --env stg --action build --output /tmp/phone-ios-stg-build --plan
+mix desktop.deploy --app phone --os ios --env stg --action build --output /tmp/phone-ios-stg-build
+```
+
+The iOS step calls `xcodebuild archive` and exports an IPA using the selected
+scheme and the project's existing signing configuration. Use a store export
+plist (`method` = `app-store-connect` or legacy `app-store`); its destination
+must be `export` or omitted. The CLI writes a private export-only copy so a
+build cannot accidentally request an Xcode upload. Android runs the profile's
+Gradle release bundle task with caching disabled and checks the new signed AAB
+using locally installed `bundletool` and JDK `jarsigner`. The existing native
+build phases must call `run_mix`; this task does not regenerate native projects.
+Staging still needs matching bundle/package IDs, schemes/flavors, permissions
+and signing setup. The CLI checks the binary ID; it does not rename a native app.
+
+The native subprocess gets `MIX_ENV=prod`, `DESKTOP_DEPLOY_PROFILE`,
+`DESKTOP_DEPLOY_APP_ID`, `DESKTOP_DEPLOY_API_BASE_URL`, and
+`NANA_API_BASE_URL`. Both staging and production use `MIX_ENV=prod` for packaging.
+Applications must read and validate these inputs where appropriate. New apps
+should use `DESKTOP_DEPLOY_API_BASE_URL`; `NANA_API_BASE_URL` is a compatibility
+alias. The
+reported `configured_api_base_url` is a selected build input, not proof of the
+URL actually embedded in the binary. Test that the real app connects to the
+expected backend before distribution. Keep compile-time caches isolated.
+
+**Validate and upload locally.** Copy the artifact path and SHA-256 from the
+build result (or verify the source and digest independently for a prebuilt
+binary). `--plan` reads only local configuration and file metadata: it launches
+no subprocess and does not connect to a store. To execute, explicitly pass
+the full profile name and digest. The CLI privately stages the exact file,
+checks its digest and the embedded app ID, and uploads that staged artifact.
+
+```bash
+mix desktop.deploy --app phone --os ios --env stg --action upload --artifact /tmp/phone-ios-stg-build/app.ipa --plan
+mix desktop.deploy --app phone --os ios --env stg --action upload --artifact /tmp/phone-ios-stg-build/app.ipa --sha256 "$ARTIFACT_SHA256" --confirm-upload phone-ios-stg
+```
+
+- **iOS / iPadOS:** Xcode CLI (`xcrun altool`) and Python 3 are needed. Set
+  `ASC_KEY_ID` and `ASC_ISSUER_ID`, and install the App Store Connect team API
+  key in altool's standard private-key search location (for example
+  `~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8`). Create the matching app
+  record in App Store Connect first. The CLI runs Apple validation and then
+  upload; success does not mean that Apple has finished processing the build
+  or that TestFlight or App Review has started.
+- **Android:** Install `fastlane`, `bundletool` and a JDK; set
+  `PLAY_SERVICE_ACCOUNT_FILE` to an absolute credentials path outside the
+  checkout. The app and Play upload signing must already be configured.
+  Fastlane uploads the AAB to Google Play's `internal` track as a **draft**
+  using the Android Publisher API. It does not distribute to testers, promote
+  the build, or send listing metadata. Existing Play Console onboarding or
+  first-upload requirements are separate.
+
+Neither uploader is downloaded or installed by this task. The CLI does not
+print subprocess output or credentials. An upload error or timeout may leave
+the remote state unknown; verify the build number in the relevant console
+before retrying. Build and upload are separate operations, and passing a
+prebuilt artifact is an explicit operator decision.
+
+- [Apple App Store Connect upload guide](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds)
+- [Fastlane supply](https://docs.fastlane.tools/actions/supply/)
+- [Google Play release tracks](https://developers.google.com/android-publisher/tracks)
+
 ### 4. Install and Launch a Native Artifact
 
 Select the platform, exact target ID, existing native artifact, and embedded app identifier explicitly. Inspect the command plan first:
