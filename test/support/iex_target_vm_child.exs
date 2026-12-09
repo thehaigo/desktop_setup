@@ -1,4 +1,4 @@
-defmodule DesktopSetup.Test.IexTargetVmChild do
+defmodule MobileSetup.Test.IexTargetVmChild do
   @moduledoc false
 
   @failure_categories [
@@ -53,7 +53,7 @@ defmodule DesktopSetup.Test.IexTargetVmChild do
 
     {pid, monitor} =
       spawn_monitor(fn ->
-        send(parent, {:target_run_result, DesktopSetup.Devex.IexTargetRuntime.run(root)})
+        send(parent, {:target_run_result, MobileSetup.Devex.IexTargetRuntime.run(root)})
       end)
 
     receive do
@@ -98,4 +98,4 @@ defmodule DesktopSetup.Test.IexTargetVmChild do
   end
 end
 
-System.halt(DesktopSetup.Test.IexTargetVmChild.run())
+System.halt(MobileSetup.Test.IexTargetVmChild.run())

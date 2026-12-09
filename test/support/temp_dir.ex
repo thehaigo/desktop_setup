@@ -1,4 +1,4 @@
-defmodule DesktopSetup.Test.TempDir do
+defmodule MobileSetup.Test.TempDir do
   @moduledoc false
 
   def create!(prefix) when is_binary(prefix) do

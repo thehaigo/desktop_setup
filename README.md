@@ -1,6 +1,8 @@
-# DesktopSetup
+# mobile_setup
 
-Setup library for [ElixirDesktop](https://github.com/elixir-desktop/desktop) — build native iOS and Android apps from your Phoenix application.
+**elixir-mobile** tools for turning a Phoenix app into native iOS and Android apps. The generated projects still use the upstream [ElixirDesktop](https://github.com/elixir-desktop/desktop) runtime.
+
+This version uses the `mobile.*` Mix tasks and the `:mobile_setup` development dependency. Existing projects must update their dependency and any task calls in their native build scripts. The runtime manifest and native build formats are unchanged.
 
 ## Requirements
 
@@ -29,58 +31,58 @@ brew install carthage xcodegen
 
 ## Installation
 
-Add `desktop_setup` to your list of dependencies in `mix.exs`:
+After the GitHub repository is available, add `mobile_setup` as a development dependency in `mix.exs`:
 
 ```elixir
 def deps do
   [
-    {:desktop_setup, github: "thehaigo/desktop_setup", only: :dev, env: :dev}
+    {:mobile_setup, github: "thehaigo/mobile_setup", only: :dev, env: :dev}
   ]
 end
 ```
 
 ## Usage
 
-### Create a new ElixirDesktop app
+### Create a new elixir-mobile app
 
-The DesktopNew Mix archive lets you use `mix desktop.new` outside an existing
+The MobileNew Mix archive lets you use `mix mobile.new` outside an existing
 Mix project. The published installation command will be
-`mix archive.install hex desktop_new`; until then, use the local build
-instructions in `../desktop_new/README.md` when the projects are checked out
+`mix archive.install hex mobile_new`; until then, use the local build
+instructions in `../mobile_new/README.md` when the projects are checked out
 side by side.
 
-You can also run the generator from an existing Mix project where `desktop_setup`
+You can also run the generator from an existing Mix project where `mobile_setup`
 is available and the local `phx_new` archive is installed:
 
 ```bash
-mix desktop.new sample_app
-mix desktop.new sample_app --os android --database none
-mix desktop.new sample_app --database none --no-mailer --no-dashboard
-mix desktop.new sample_app --desktop-setup-path /path/to/desktop_setup
+mix mobile.new sample_app
+mix mobile.new sample_app --os android --database none
+mix mobile.new sample_app --database none --no-mailer --no-dashboard
+mix mobile.new sample_app --mobile-setup-path /path/to/mobile_setup
 ```
 
 The defaults are both native scaffolds and SQLite. Choose `--os ios`, `--os android`, or `--os both`, and `--database sqlite`, `--database none`, or the iOS-only `--database turso` integration described below. The destination must be a new directory with a lowercase snake-case app name; existing directories are never overwritten. The wrapper rejects other Phoenix generator options and database adapters instead of silently ignoring them.
 
-Generation uses the locally installed `phx_new` with dependency installation and version checks disabled. It applies the same conversion as `mix desktop.install`, then creates the selected native scaffolds without fetching dependencies or running native builds. After generation, enter the new directory and run `mix deps.get && mix format`.
+Generation uses the locally installed `phx_new` with dependency installation and version checks disabled. It applies the same conversion as `mix mobile.install`, then creates the selected native scaffolds without fetching dependencies or running native builds. After generation, enter the new directory and run `mix deps.get && mix format`.
 
-The defaults retain Phoenix's mailer and LiveDashboard options. To omit only those optional components, pass `--no-mailer` and/or `--no-dashboard` explicitly. `desktop.new` checks the installed `phx_new` help before creating files and refuses a requested flag that this local generator does not support. These flags do not disable LiveView, HTML, esbuild, or Tailwind, so the normal web/JavaScript asset workflow remains generated.
+The defaults retain Phoenix's mailer and LiveDashboard options. To omit only those optional components, pass `--no-mailer` and/or `--no-dashboard` explicitly. `mobile.new` checks the installed `phx_new` help before creating files and refuses a requested flag that this local generator does not support. These flags do not disable LiveView, HTML, esbuild, or Tailwind, so the normal web/JavaScript asset workflow remains generated.
 
 ### Turso database (local, unpublished integration)
 
 Turso uses the official Rust Turso engine through the local `turso_ex` Ecto adapter. `turso_ex` and its prebuilt iOS archive packages are not published to Hex, so Turso generation requires an explicit local checkout path; no unavailable version pin or developer-specific absolute path is written by default. Turso scaffolding is currently iOS-only because Android does not have matching Turso NIF assets.
 
-From the `desktop_setup` checkout, generate an iOS project with local sibling checkouts:
+From the `mobile_setup` checkout, generate an iOS project with local sibling checkouts:
 
 ```bash
-mix desktop.new sample_app --os ios --database turso \
-  --turso-ex-path ../turso_ex --desktop-setup-path .
+mix mobile.new sample_app --os ios --database turso \
+  --turso-ex-path ../turso_ex --mobile-setup-path .
 ```
 
 Paths may be relative or contain spaces; quote them for the shell, for example `--turso-ex-path "../local TursoEx checkout"`. The source path is resolved from the command's working directory, then written to the generated dependencies as a relative path from the app. The generator and installer validate the local checkout and its device/Simulator archive checksums before editing the app.
 
-`--turso-ex-path` is resolved from the directory where the command runs. The generated `mix.exs` records relative local path dependencies for `turso_ex`, `turso_ex_ios_device`, and `turso_ex_ios_simulator`, and removes the Phoenix generator's unused SQLite adapter dependency. It does not run `mix deps.get`, create credentials, or connect to Turso Cloud. For an existing Ecto Phoenix project, run `mix desktop.install --database turso --turso-ex-path PATH`; an existing Ecto Repo is required. Without `--database`, `desktop.install` continues to infer the configured adapter.
+`--turso-ex-path` is resolved from the directory where the command runs. The generated `mix.exs` records relative local path dependencies for `turso_ex`, `turso_ex_ios_device`, and `turso_ex_ios_simulator`, and removes the Phoenix generator's unused SQLite adapter dependency. It does not run `mix deps.get`, create credentials, or connect to Turso Cloud. For an existing Ecto Phoenix project, run `mix mobile.install --database turso --turso-ex-path PATH`; an existing Ecto Repo is required. Without `--database`, `mobile.install` continues to infer the configured adapter.
 
-The Turso Repo stores its local database at `Desktop.OS.home()/.config/<app>/database.db` and runs standard Ecto migrations during non-test application startup. Switching an existing app from SQLite changes its configured DB path; it does not copy, migrate, or delete the old SQLite database. Keep and back up that file separately if you need its data. Do not run `mix desktop.migrations.convert` for Turso; that task is for the SQLite adapter conversion path. Sync is disabled by default. A local-only Turso database cannot be promoted to sync later; configure the Repo's `remote_url` before its first open if this database is intended to sync, then pass a short-lived token from your own authentication flow to `<AppNamespace>.sync_after_auth(token)`. For example, in `config/runtime.exs`:
+The Turso Repo stores its local database at `Desktop.OS.home()/.config/<app>/database.db` and runs standard Ecto migrations during non-test application startup. Switching an existing app from SQLite changes its configured DB path; it does not copy, migrate, or delete the old SQLite database. Keep and back up that file separately if you need its data. Do not run `mix mobile.migrations.convert` for Turso; that task is for the SQLite adapter conversion path. Sync is disabled by default. A local-only Turso database cannot be promoted to sync later; configure the Repo's `remote_url` before its first open if this database is intended to sync, then pass a short-lived token from your own authentication flow to `<AppNamespace>.sync_after_auth(token)`. For example, in `config/runtime.exs`:
 
 ```elixir
 config :sample_app, SampleApp.Repo,
@@ -90,7 +92,7 @@ config :sample_app, SampleApp.Repo,
 
 The URL only enables the sync pool; the app calls `sync_after_auth/1` only when your own authentication flow supplies a token. This integration does not create tokens, sign users in, or provision a cloud database.
 
-When applying `mix desktop.install --database turso` to an already installed SQLite app, the installer updates only a recognized, unchanged generated SQLite application module. If it detects custom edits in that module or an unknown runtime profile, it stops before changing project files and explains what must be reviewed manually. It never treats a `Desktop.OS.home()` string alone as proof that the Turso setup is complete.
+When applying `mix mobile.install --database turso` to an already installed SQLite app, the installer updates only a recognized, unchanged generated SQLite application module. If it detects custom edits in that module or an unknown runtime profile, it stops before changing project files and explains what must be reviewed manually. It never treats a `Desktop.OS.home()` string alone as proof that the Turso setup is complete.
 
 The generated iOS scaffold omits the template `liberlang.xcframework`, which does not contain Turso's static NIF. The `runtimes` checkout reads `.desktop-runtime-profile` from the generated app when `RUNTIMES_APP_ROOT` is set; `database=turso` selects `nifs=turso_ex`. Fetch the app's local path dependencies first, then build the runtime from the `runtimes` checkout:
 
@@ -113,48 +115,48 @@ cp "$RUNTIMES/_build/ios-runtime.manifest" "$APP/native/ios/"
     while IFS= read -r file; do shasum -a 256 "$file"; done > SHA256SUMS
   shasum -a 256 ios-runtime.manifest >> SHA256SUMS
 )
-(cd "$APP" && mix desktop.setup.ios)
+(cd "$APP" && mix mobile.setup.ios)
 ```
 
-`mix desktop.setup.ios` validates the runtime manifest, checksums, Turso NIF profile, and both iOS arm64 slices before invoking XcodeGen. The template's `project.yml` declares `liberlang.xcframework` as a framework dependency, so XcodeGen resolves the staged framework at `native/ios/liberlang.xcframework`; after generation, inspect the resulting project reference with:
+`mix mobile.setup.ios` validates the runtime manifest, checksums, Turso NIF profile, and both iOS arm64 slices before invoking XcodeGen. The template's `project.yml` declares `liberlang.xcframework` as a framework dependency, so XcodeGen resolves the staged framework at `native/ios/liberlang.xcframework`; after generation, inspect the resulting project reference with:
 
 ```bash
 grep -n "liberlang.xcframework" "$APP"/native/ios/*.xcodeproj/project.pbxproj
 ```
 
-These checks establish that the profile and Xcode project reference the staged Turso-enabled runtime. They do not establish that Xcode linked or ran it; run an Xcode build on a Mac to verify linkage for the selected destination. The prebuilt archives cover iOS arm64 device and arm64 Simulator; consumers of those packaged targets do not need Rust or Cargo. Physical-device execution is not claimed here. Android Turso packaging is unsupported; `desktop.new` rejects `--database turso` unless `--os ios` is selected, and `mix desktop.setup.android` reports the limitation.
+These checks establish that the profile and Xcode project reference the staged Turso-enabled runtime. They do not establish that Xcode linked or ran it; run an Xcode build on a Mac to verify linkage for the selected destination. The prebuilt archives cover iOS arm64 device and arm64 Simulator; consumers of those packaged targets do not need Rust or Cargo. Physical-device execution is not claimed here. Android Turso packaging is unsupported; `mobile.new` rejects `--database turso` unless `--os ios` is selected, and `mix mobile.setup.android` reports the limitation.
 
-`desktop.new` writes the selected database and native NIF profile to `.desktop-runtime-profile` in the generated project. `--database none` omits Ecto and SQLite dependencies and selects `nifs=none`; SQLite selects `nifs=exqlite`. The separate `runtimes` checkout reads this handoff when you point `RUNTIMES_APP_ROOT` at the app. For example, from `runtimes`, run `RUNTIMES_APP_ROOT=/path/to/sample_app mix package.android.runtime --target arm64`. `RUNTIMES_NIFS` explicitly overrides the recorded NIF selection. The runtime task rejects `none` when the app's `mix.exs` or `mix.lock` declares `ecto_sqlite3` or `exqlite`; this check happens before packaging. The profile keeps OTP's built-in crypto and ASN.1 NIFs. Inspect the resulting runtime package before replacing native template libraries. This profile changes package contents; it does not claim startup, memory, or power improvements.
+`mobile.new` writes the selected database and native NIF profile to `.desktop-runtime-profile` in the generated project. `--database none` omits Ecto and SQLite dependencies and selects `nifs=none`; SQLite selects `nifs=exqlite`. The separate `runtimes` checkout reads this handoff when you point `RUNTIMES_APP_ROOT` at the app. For example, from `runtimes`, run `RUNTIMES_APP_ROOT=/path/to/sample_app mix package.android.runtime --target arm64`. `RUNTIMES_NIFS` explicitly overrides the recorded NIF selection. The runtime task rejects `none` when the app's `mix.exs` or `mix.lock` declares `ecto_sqlite3` or `exqlite`; this check happens before packaging. The profile keeps OTP's built-in crypto and ASN.1 NIFs. Inspect the resulting runtime package before replacing native template libraries. This profile changes package contents; it does not claim startup, memory, or power improvements.
 
 To use a manifest-verified Android runtime in a generated app, build the matching profile in `runtimes`, then stage its artifacts from that checkout:
 
 ```bash
-mix desktop.runtime.stage \
+mix mobile.runtime.stage \
   --manifest /path/to/runtimes/_build/android-runtime.manifest \
   --source-root /path/to/runtimes/_build \
   --abis arm64-v8a
-mix desktop.runtime.preflight
-mix desktop.build --os android
+mix mobile.runtime.preflight
+mix mobile.build --os android
 ```
 
-The stage is immutable and selected through a local receipt. `--abis` must match the ABI set packaged for that manifest; use a separate runtime output when changing profile or target set. `desktop.runtime.preflight` verifies the stage and, during `run_mix`, the generated release identity before accepting `app.zip`. Android consumes the staged ERTS and optional Exqlite NIF ZIPs alongside the matching static runtime archive. Unit/fake verification and the remaining package comparison are recorded in [runtime profile analysis](docs/runtime-profile-analysis.md).
+The stage is immutable and selected through a local receipt. `--abis` must match the ABI set packaged for that manifest; use a separate runtime output when changing profile or target set. `mobile.runtime.preflight` verifies the stage and, during `run_mix`, the generated release identity before accepting `app.zip`. Android consumes the staged ERTS and optional Exqlite NIF ZIPs alongside the matching static runtime archive. Unit/fake verification and the remaining package comparison are recorded in [runtime profile analysis](docs/runtime-profile-analysis.md).
 
-By default, the generated app declares `desktop_setup` as a GitHub development dependency on public `main`. The current changes in this checkout are unpublished, so that default does not provide them until they are published. To use this local checkout now, pass `--desktop-setup-path PATH`; the path is resolved from the directory where `mix desktop.new` runs and must contain a valid `mix.exs` declaring `app: :desktop_setup`. For example, use `mix desktop.new sample_app --desktop-setup-path /path/to/desktop_setup`. The explicitly selected path is written relative to the generated app where the paths share a filesystem root. No local path dependency is added implicitly.
+The standalone `mobile_new` archive pins the generated app to the same `mobile_setup` Git tag it used for generation. Running `mix mobile.new` directly from the `mobile_setup` checkout instead writes a dependency on GitHub main. Before the repository and tag are available, pass `--mobile-setup-path PATH` to use a local checkout. The path is resolved from the working directory, must point to an `app: :mobile_setup` project, and is recorded relative to the generated app when the paths share a filesystem root.
 
-For iOS, `desktop.new` leaves a marked XcodeGen scaffold. After `mix deps.get` and installing XcodeGen and Carthage, run `mix desktop.setup.ios` to generate the Xcode project and fetch its Carthage dependencies. Existing or modified iOS project specs without a valid scaffold marker are left untouched.
+For iOS, `mobile.new` leaves a marked XcodeGen scaffold. After `mix deps.get` and installing XcodeGen and Carthage, run `mix mobile.setup.ios` to generate the Xcode project and fetch its Carthage dependencies. Existing or modified iOS project specs without a valid scaffold marker are left untouched.
 
-### 1. Install ElixirDesktop into your Phoenix app
+### 1. Install elixir-mobile into your Phoenix app
 
 ```bash
-mix desktop.install
+mix mobile.install
 ```
 
-This modifies your Phoenix app's config, endpoint, application module, and `mix.exs` for ElixirDesktop compatibility. The task is idempotent — safe to run multiple times.
+This modifies your Phoenix app's config, endpoint, application module, and `mix.exs` for elixir-mobile compatibility. The task is idempotent — safe to run multiple times.
 
 ### 2. iOS Setup
 
 ```bash
-mix desktop.setup.ios
+mix mobile.setup.ios
 cd native/ios
 open YourAppName.xcodeproj
 ```
@@ -169,7 +171,7 @@ cd native/ios
 ### 3. Android Setup
 
 ```bash
-mix desktop.setup.android
+mix mobile.setup.android
 ```
 
 Open `native/android` in Android Studio and build. If you encounter build errors:
@@ -186,25 +188,25 @@ To fetch pinned native runtime files instead of copying them by hand, see
 
 Newly generated native projects include `desktop_runtime.conf` in the app bundle/APK. Leave its example keys commented to keep the existing native `erl_start` arguments unchanged. The initial allowlist accepts `normal_schedulers` and `dirty_cpu_schedulers` (1–16), plus `normal_busywait` and `dirty_cpu_busywait` (`none`, `very_short`, `short`, `medium`, `long`, or `very_long`). The native launcher validates the complete file before calling `erl_start`; unknown keys, duplicate keys, unsupported values, files over 4 KiB, and lines over 256 bytes stop startup with a configuration error. The launchers call OTP's C `erl_start` entry point directly and insert the native option form before the existing `--` boundary. These settings do not alter `runtime.exs`, Phoenix configuration, or the packaged release. See the [OTP 28 emulator options reference](https://www.erlang.org/docs/28/apps/erts/erl_cmd.html) for the `erl` wrapper syntax and the [OTP 28.3.1 native startup parser](https://github.com/erlang/otp/blob/OTP-28.3.1/erts/emulator/beam/erl_init.c#L3626-L3650) for `erl_start` parsing.
 
-`mix desktop.setup.ios` and `mix desktop.setup.android` leave an existing `native/ios` or `native/android` directory unchanged. They do not migrate a project generated before runtime config support. To adopt this feature in an existing native project, update its launcher source and shared `desktop_runtime_config.hpp`, add the matching `desktop_runtime.conf` to the iOS app resources or Android `app/src/main/assets`, and rebuild the native app. If an updated launcher cannot find its bundled config, it rejects startup before `erl_start`.
+`mix mobile.setup.ios` and `mix mobile.setup.android` leave an existing `native/ios` or `native/android` directory unchanged. They do not migrate a project generated before runtime config support. To adopt this feature in an existing native project, update its launcher source and shared `desktop_runtime_config.hpp`, add the matching `desktop_runtime.conf` to the iOS app resources or Android `app/src/main/assets`, and rebuild the native app. If an updated launcher cannot find its bundled config, it rejects startup before `erl_start`.
 
 To build the Elixir release bundle through one common Mix task, choose a platform explicitly:
 
 ```bash
-mix desktop.build --os ios
-mix desktop.build --os android --timeout-seconds 2400
-mix desktop.build --os both
+mix mobile.build --os ios
+mix mobile.build --os android --timeout-seconds 2400
+mix mobile.build --os both
 ```
 
 The task delegates to the generated platform `run_mix` scripts, writes a JSON result line to stdout, and sends build output to stderr. It checks that a new `app.zip` exists before reporting success, and restores the previous bundle if the command fails. `both` runs iOS and Android sequentially. The default timeout is 1800 seconds per platform; set `--timeout-seconds` to a value from 1 to 86400 to override it. This command creates the Elixir release bundle; it does not build/install the native shell or launch a device. The existing scripts may retrieve dependencies when required.
 
 ### Local store deployment
 
-`mix desktop.deploy` selects an explicit app, OS and environment from a local
+`mix mobile.deploy` selects an explicit app, OS and environment from a local
 `deploy.yml`. It can build a store binary without uploading it, or upload a
 previously built binary. There is no CI integration, automatic promotion,
 App Review submission, public release, or device installation in this task.
-Existing `desktop.build` and `desktop.run` are unchanged.
+Existing `mobile.build` and `mobile.run` are unchanged.
 
 Example `deploy.yml` (replace all IDs, URLs and paths with those configured by
 your app):
@@ -255,8 +257,8 @@ leave partial output; use a new directory when repeating it. Move the previous
 Gradle AAB out of the native output path before retrying.
 
 ```bash
-mix desktop.deploy --app phone --os ios --env stg --action build --output /tmp/phone-ios-stg-build --plan
-mix desktop.deploy --app phone --os ios --env stg --action build --output /tmp/phone-ios-stg-build
+mix mobile.deploy --app phone --os ios --env stg --action build --output /tmp/phone-ios-stg-build --plan
+mix mobile.deploy --app phone --os ios --env stg --action build --output /tmp/phone-ios-stg-build
 ```
 
 The iOS step calls `xcodebuild archive` and exports an IPA using the selected
@@ -288,8 +290,8 @@ the full profile name and digest. The CLI privately stages the exact file,
 checks its digest and the embedded app ID, and uploads that staged artifact.
 
 ```bash
-mix desktop.deploy --app phone --os ios --env stg --action upload --artifact /tmp/phone-ios-stg-build/app.ipa --plan
-mix desktop.deploy --app phone --os ios --env stg --action upload --artifact /tmp/phone-ios-stg-build/app.ipa --sha256 "$ARTIFACT_SHA256" --confirm-upload phone-ios-stg
+mix mobile.deploy --app phone --os ios --env stg --action upload --artifact /tmp/phone-ios-stg-build/app.ipa --plan
+mix mobile.deploy --app phone --os ios --env stg --action upload --artifact /tmp/phone-ios-stg-build/app.ipa --sha256 "$ARTIFACT_SHA256" --confirm-upload phone-ios-stg
 ```
 
 - **iOS / iPadOS:** Xcode CLI (`xcrun altool`) and macOS system tools (`plutil` and
@@ -323,11 +325,11 @@ prebuilt artifact is an explicit operator decision.
 Select the platform, exact target ID, existing native artifact, and embedded app identifier explicitly. Inspect the command plan first:
 
 ```bash
-mix desktop.run --os ios --device SIMULATOR_UDID \
+mix mobile.run --os ios --device SIMULATOR_UDID \
   --artifact /path/to/YourApp.app \
   --app-id com.example.yourapp --plan
 
-mix desktop.run --os android --device ADB_SERIAL \
+mix mobile.run --os android --device ADB_SERIAL \
   --artifact native/android/app/build/outputs/apk/debug/app-debug.apk \
   --app-id com.example.yourapp/.MainActivity --plan
 ```
@@ -341,17 +343,17 @@ For an install-only run, add `--install-only`; the plan and execution then conta
 First inspect the planned command without accessing a device:
 
 ```bash
-mix desktop.logs --os ios --device SIMULATOR_UDID --process APP_PROCESS --plan
-mix desktop.logs --os ios --device SIMULATOR_UDID --process APP_PROCESS \
+mix mobile.logs --os ios --device SIMULATOR_UDID --process APP_PROCESS --plan
+mix mobile.logs --os ios --device SIMULATOR_UDID --process APP_PROCESS \
   --subsystem com.example.yourapp --category BridgeLifecycle \
   --lines 64 --max-bytes 16384 --timeout-seconds 30
-mix desktop.logs --os android --device ADB_SERIAL --pid APP_PID --plan
-mix desktop.logs --os ios --device SIMULATOR_UDID --process APP_PROCESS --raw
+mix mobile.logs --os android --device ADB_SERIAL --pid APP_PID --plan
+mix mobile.logs --os ios --device SIMULATOR_UDID --process APP_PROCESS --raw
 ```
 
 The iOS command requires the app process name explicitly via `--process`; its unified-log query is filtered by process name, not PID. Android requires `--pid` and uses logcat's PID filter. Both require an explicit target and do not enumerate devices. iOS can further narrow unified logs with exact `--subsystem` and `--category` matches. A PID observed in a parsed record is represented only by a one-way correlation hash; it is not an iOS query filter. Remove `--plan` to run the finite retrieval. iOS asks for the previous five minutes; Android asks for the selected PID's most recent `--lines` records in the device log buffer (the elapsed age depends on buffer activity). Both platforms default to 1,000 lines and a 1 MiB output cap. `--lines` accepts 1 through 100,000, `--max-bytes` accepts 1 through 1,048,576, and `--timeout-seconds` defaults to 30 and accepts at most 300. Retrieval stops when the command ends, either output cap is reached, or the timeout expires; reaching a cap terminates the local command process group. On timeout or cap, cleanup sends TERM and then KILL if the group has not exited, allowing up to two 2-second cleanup windows. Follow mode is unsupported.
 
-By default, stdout contains one JSON result with bounded structured log records. Common authorization, cookie, bearer, token, password, and API-key forms are redacted. Timestamps retain their source value without timezone inference; correlation IDs are hashed. Source labels require a recognized OS tag or an allowlisted native lifecycle marker. Phoenix-looking text and self-reported source fields remain `unknown` until an independently verified producer is added. Redaction covers common credential patterns and is not a general guarantee that arbitrary log text contains no sensitive information. Use `--raw` only when you explicitly need the bounded unmodified capture on stderr; raw output may contain secrets, while the JSON result remains sanitized. No log artifact is persisted. Fake `adb` and `xcrun` CLI fixtures verify target selection, sanitization, raw opt-in, caps, failure, timeout, and JSON shape. Dedicated iOS Simulator and Android AVD smokes have run the real `desktop.run` install/launch and `desktop.logs` retrieval. Android evidence is emulator-only, and physical Android retrieval remains unverified. Target-specific gaps are stated alongside these command limits.
+By default, stdout contains one JSON result with bounded structured log records. Common authorization, cookie, bearer, token, password, and API-key forms are redacted. Timestamps retain their source value without timezone inference; correlation IDs are hashed. Source labels require a recognized OS tag or an allowlisted native lifecycle marker. Phoenix-looking text and self-reported source fields remain `unknown` until an independently verified producer is added. Redaction covers common credential patterns and is not a general guarantee that arbitrary log text contains no sensitive information. Use `--raw` only when you explicitly need the bounded unmodified capture on stderr; raw output may contain secrets, while the JSON result remains sanitized. No log artifact is persisted. Fake `adb` and `xcrun` CLI fixtures verify target selection, sanitization, raw opt-in, caps, failure, timeout, and JSON shape. Dedicated iOS Simulator and Android AVD smokes have run the real `mobile.run` install/launch and `mobile.logs` retrieval. Android evidence is emulator-only, and physical Android retrieval remains unverified. Target-specific gaps are stated alongside these command limits.
 
 ### Development BEAM bundle and control plan
 
@@ -372,12 +374,12 @@ The successful CLI JSON includes `field_provenance`: OTP/ERTS/Elixir versions, l
 
 After installing a Debug app on the selected iOS Simulator or Android target, run one explicit status exchange:
 
-Run the command from the host Phoenix project root. The status task and its bundle builder use the same Mix project context: the task verifies `Mix.Project.config()[:app]`, that app's `:desktop_devex_status` configuration, the configured app ID/target architecture, and a 64-character lowercase `app_build_id` before target confirmation, bundle generation, or credentials. Running from the `desktop_setup` library checkout or another project without this host configuration returns `host_project_required` before target callbacks or credentials.
+Run the command from the host Phoenix project root. The status task and its bundle builder use the same Mix project context: the task verifies `Mix.Project.config()[:app]`, that app's `:desktop_devex_status` configuration, the configured app ID/target architecture, and a 64-character lowercase `app_build_id` before target confirmation, bundle generation, or credentials. Running from the `mobile_setup` library checkout or another project without this host configuration returns `host_project_required` before target callbacks or credentials.
 
 Use the same launcher for a local preflight plan. It checks the host config but does not build a bundle, create credentials, open a listener, or access a target:
 
 ```bash
-MIX_ENV=dev mix desktop.dev.status \
+MIX_ENV=dev mix mobile.dev.status \
   --os ios --device SIMULATOR_UDID --app-id com.example.yourapp \
   --target-arch ios-simulator-arm64 --dry-run
 ```
@@ -385,7 +387,7 @@ MIX_ENV=dev mix desktop.dev.status \
 The `planned` JSON includes the resolved Mix app, project root, configured app ID and target architecture, `app_build_id`, and the status task source/BEAM hashes with a current-source check, so a fixed launcher can record exactly which host project and task build it preflighted.
 
 ```bash
-MIX_ENV=dev mix desktop.dev.status \
+MIX_ENV=dev mix mobile.dev.status \
   --os ios --device SIMULATOR_UDID --app-id com.example.yourapp \
   --target-arch ios-simulator-arm64 --confirm-target-access
 ```
@@ -403,20 +405,20 @@ config :your_app, :desktop_dev_reload_modules, [YourAppWeb.PageLive]
 Build a separate BEAM bundle for one target architecture, then inspect a status plan:
 
 ```bash
-MIX_ENV=dev mix desktop.dev.bundle \
+MIX_ENV=dev mix mobile.dev.bundle \
   --os ios --target-arch ios-simulator-arm64 \
   --app-id com.example.yourapp --module YourAppWeb.PageLive
 
-MIX_ENV=dev mix desktop.dev --operation status --os ios \
+MIX_ENV=dev mix mobile.dev --operation status --os ios \
   --device SIMULATOR_UDID --app-id com.example.yourapp \
   --bundle _build/dev/desktop_dev/bundles/ios/ios-simulator-arm64/BUNDLE_ID --plan
 ```
 
-The reload bundle is stored under the Mix dev build path and excluded from production compile paths, release files, and native resources. It contains only selected, verified BEAM files; this is not a full app package. `mix desktop.dev.status` is a distinct read-only operation whose one-shot bootstrap is consumed and deleted before TLS completes. The status modules are loaded from a fixed startup entrypoint; the existing native UI Bridge is unchanged. The native status startup hook is compiled only in Debug configurations; Release omits the hook and the dev-only BEAM modules. Host fixtures cover fake listener/target and host-live-VM paths. Two real target attempts failed without a validated status response or BEAM payload, so live status retrieval is not demonstrated. Reload remains local planning/fake-transport only and is not part of the IEx command described below; an allowlist does not make arbitrary code safe. JS/CSS changes still require asset deployment and app bundle rebuild, while Swift/Kotlin and NIF/ERTS changes require native/runtime rebuild and relaunch. The transport, authentication, cleanup, and measurement limits are described above.
+The reload bundle is stored under the Mix dev build path and excluded from production compile paths, release files, and native resources. It contains only selected, verified BEAM files; this is not a full app package. `mix mobile.dev.status` is a distinct read-only operation whose one-shot bootstrap is consumed and deleted before TLS completes. The status modules are loaded from a fixed startup entrypoint; the existing native UI Bridge is unchanged. The native status startup hook is compiled only in Debug configurations; Release omits the hook and the dev-only BEAM modules. Host fixtures cover fake listener/target and host-live-VM paths. Two real target attempts failed without a validated status response or BEAM payload, so live status retrieval is not demonstrated. Reload remains local planning/fake-transport only and is not part of the IEx command described below; an allowlist does not make arbitrary code safe. JS/CSS changes still require asset deployment and app bundle rebuild, while Swift/Kotlin and NIF/ERTS changes require native/runtime rebuild and relaunch. The transport, authentication, cleanup, and measurement limits are described above.
 
 ### Target-side IEx (Debug only)
 
-The separate `mix desktop.dev.iex` operation uses a short-lived, one-target TLS session to evaluate Elixir in the app's embedded BEAM. In `config/dev.exs`, configure the installed app identity for the current target build:
+The separate `mix mobile.dev.iex` operation uses a short-lived, one-target TLS session to evaluate Elixir in the app's embedded BEAM. In `config/dev.exs`, configure the installed app identity for the current target build:
 
 ```elixir
 config :your_app, :desktop_devex_iex,
@@ -428,17 +430,17 @@ config :your_app, :desktop_devex_iex,
 `app_build_id` is a required correlation label; this path does not independently attest the installed native binary. Make a no-side-effect plan first. Because the bootstrap is read at BEAM startup, a live session terminates and relaunches the selected app; volatile in-memory process state is lost. The live command requires separate confirmation of target access, arbitrary code execution, and that app restart:
 
 ```bash
-MIX_ENV=dev mix desktop.dev.iex \
+MIX_ENV=dev mix mobile.dev.iex \
   --os ios --device SIMULATOR_UDID --app-id com.example.yourapp \
   --target-arch ios-simulator-arm64 --plan
 
-MIX_ENV=dev mix desktop.dev.iex \
+MIX_ENV=dev mix mobile.dev.iex \
   --os ios --device SIMULATOR_UDID --app-id com.example.yourapp \
   --target-arch ios-simulator-arm64 \
   --confirm-target-access --confirm-code-execution --confirm-app-restart
 ```
 
-`mix desktop.dev --operation iex` is an alias. iOS currently supports Simulator loopback; Android uses the exact selected ADB serial and a temporary `adb reverse` mapping to a host listener bound to `127.0.0.1`. The capability and certificate are created only after all three confirmation flags are present. The session expires within five minutes, disconnects after at most 60 seconds idle, allows at most 64 evaluations, and bounds expressions/output at 8/16 KiB. The bootstrap is one-use and removed by the target before it connects; the listener, target files, credentials, and Android reverse mapping are cleaned on exit. No transcript is persisted and expressions/results are excluded from audit records and CLI JSON. The terminal displays returned values. Evaluated code has the selected BEAM's full privileges, can make its own outbound network requests, and is not sandboxed. Physical iOS has no route in this implementation.
+`mix mobile.dev --operation iex` is an alias. iOS currently supports Simulator loopback; Android uses the exact selected ADB serial and a temporary `adb reverse` mapping to a host listener bound to `127.0.0.1`. The capability and certificate are created only after all three confirmation flags are present. The session expires within five minutes, disconnects after at most 60 seconds idle, allows at most 64 evaluations, and bounds expressions/output at 8/16 KiB. The bootstrap is one-use and removed by the target before it connects; the listener, target files, credentials, and Android reverse mapping are cleaned on exit. No transcript is persisted and expressions/results are excluded from audit records and CLI JSON. The terminal displays returned values. Evaluated code has the selected BEAM's full privileges, can make its own outbound network requests, and is not sandboxed. Physical iOS has no route in this implementation.
 
 The host fixtures exercise the CLI plan, bundle staging seams, and a synthetic target exchange over pinned TLS on `127.0.0.1`. They do not demonstrate connection to an installed app or device-side runtime identity; both remain unverified until a target-specific acceptance run.
 
@@ -446,7 +448,7 @@ The host fixtures exercise the CLI plan, bundle staging seams, and a synthetic t
 
 The baseline tasks, simulator harness, and measurement scripts live in the
 separate local sibling project `../desktop_measurements`. They are not part of
-`desktop_setup`. Run those tools from that project; native build, installation,
+`mobile_setup`. Run those tools from that project; native build, installation,
 log collection and deployment stay available here.
 
 ### 6. SQLite Migrations (optional)
@@ -454,7 +456,7 @@ log collection and deployment stay available here.
 If your app uses SQLite (`ecto_sqlite3`), convert Ecto migration files for on-device execution:
 
 ```bash
-mix desktop.migrations.convert
+mix mobile.migrations.convert
 ```
 
 This converts `priv/repo/migrations/*.exs` into compiled modules under `lib/<app>/migrations/` that run at app startup.
@@ -467,10 +469,10 @@ The companion `runtimes` project writes a versioned manifest beside each package
 mix runtimes.manifest validate _build/android-runtime.manifest
 ```
 
-From a Phoenix app using this library, compare a manifest's source hashes with the runtime templates shipped in `desktop_setup`:
+From a Phoenix app using this library, compare a manifest's source hashes with the runtime templates shipped in `mobile_setup`:
 
 ```bash
-mix desktop.runtime.inspect --manifest /path/to/runtimes/_build/android-runtime.manifest
+mix mobile.runtime.inspect --manifest /path/to/runtimes/_build/android-runtime.manifest
 ```
 
 Artifact paths in the manifest are relative to the manifest directory. Pass `--source-root DIR` if the artifact files are elsewhere. The command reports source verification and whether each bundled template is a match, missing, or different; it does not copy or overwrite files.

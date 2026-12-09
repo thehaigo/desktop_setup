@@ -1,5 +1,5 @@
-defmodule DesktopSetup.Test.DevControlFixtures do
-  alias DesktopSetup.Devex.{DevBundle, ReplayGuard}
+defmodule MobileSetup.Test.DevControlFixtures do
+  alias MobileSetup.Devex.{DevBundle, ReplayGuard}
 
   def compile_module(value \\ :old) do
     module = "DesktopDevFixture.Module#{System.unique_integer([:positive, :monotonic])}"
@@ -39,7 +39,7 @@ defmodule DesktopSetup.Test.DevControlFixtures do
   def write_bundle(modules \\ nil, overrides \\ []) do
     modules = modules || [compile_module(:new)]
 
-    temp_root = DesktopSetup.Test.TempDir.create!("desktop-dev-fixture")
+    temp_root = MobileSetup.Test.TempDir.create!("desktop-dev-fixture")
     output = Path.join(temp_root, "bundle")
 
     {:ok, bundle} = DevBundle.write(output, attrs(modules, overrides))

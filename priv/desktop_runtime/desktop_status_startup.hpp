@@ -112,7 +112,7 @@ inline bool prepare_launch(const std::string &home,
 
   launch_args.insert(insertion,
                      {"-pa", ebin, "-s",
-                      "Elixir.DesktopSetup.Devex.StatusTargetRuntime", "run"});
+                      "Elixir.MobileSetup.Devex.StatusTargetRuntime", "run"});
   return true;
 }
 
@@ -143,7 +143,7 @@ inline bool prepare_iex_launch(const std::string &home,
 
   launch_args.insert(insertion,
                      {"-pa", ebin, "-s",
-                      "Elixir.DesktopSetup.Devex.IexTargetRuntime", "run"});
+                      "Elixir.MobileSetup.Devex.IexTargetRuntime", "run"});
   return true;
 }
 

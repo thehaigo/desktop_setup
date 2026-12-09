@@ -30,7 +30,7 @@ enum DesktopStartupTimeline {
     }
 
     private static let logger = Logger(
-        subsystem: Bundle.main.bundleIdentifier ?? "ElixirDesktop",
+        subsystem: Bundle.main.bundleIdentifier ?? "elixir-mobile",
         category: "BridgeLifecycle"
     )
 

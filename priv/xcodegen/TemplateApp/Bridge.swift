@@ -28,7 +28,7 @@ enum BridgeError: LocalizedError {
 
 class Bridge {
     private let lifecycleLogger = Logger(
-        subsystem: Bundle.main.bundleIdentifier ?? "ElixirDesktop",
+        subsystem: Bundle.main.bundleIdentifier ?? "elixir-mobile",
         category: "BridgeLifecycle"
     )
 

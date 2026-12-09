@@ -67,9 +67,9 @@ if [ ! -d "deps/desktop" ]; then
 fi
 
 if grep -q ":ecto_sqlite3" mix.exs; then
-  # desktop_setup is a dev-only host dependency; keep its Mix task available
+  # mobile_setup is a dev-only host dependency; keep its Mix task available
   # while compiling the converted SQLite migrations before the prod release.
-  MIX_ENV=dev mix desktop.migrations.convert || exit $?
+  MIX_ENV=dev mix mobile.migrations.convert || exit $?
 fi
 
 mix compile
@@ -92,5 +92,5 @@ APP_ARCHIVE_STAGE="$(mktemp -d "$APP_ARCHIVE_DIR/.desktop-app-archive-stage.XXXX
 ( cd "$TMP_DIR" && zip -9r "$APP_ARCHIVE_STAGE/app.zip" lib/ releases/ desktop-runtime-identity.properties --exclude "*.so" )
 [ -s "$APP_ARCHIVE_STAGE/app.zip" ] || { echo "Release archive is empty"; exit 1; }
 unzip -tq "$APP_ARCHIVE_STAGE/app.zip"
-MIX_ENV=dev mix desktop.runtime.preflight --release-archive "$APP_ARCHIVE_STAGE/app.zip"
+MIX_ENV=dev mix mobile.runtime.preflight --release-archive "$APP_ARCHIVE_STAGE/app.zip"
 mv -f "$APP_ARCHIVE_STAGE/app.zip" "$APP_FILE"

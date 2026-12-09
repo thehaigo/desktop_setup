@@ -10,9 +10,9 @@ In a Phoenix app that uses this library, put the approved URLs, exact sizes in
 bytes, and lowercase SHA-256 values in a manifest, then choose the target:
 
 ```sh
-mix desktop.setup.ios --scaffold-only --assets-manifest desktop-assets.json
-mix desktop.setup.ios --assets-manifest desktop-assets.json
-mix desktop.setup.android --assets-manifest desktop-assets.json
+mix mobile.setup.ios --scaffold-only --assets-manifest desktop-assets.json
+mix mobile.setup.ios --assets-manifest desktop-assets.json
+mix mobile.setup.android --assets-manifest desktop-assets.json
 ```
 
 Each command selects only entries for its platform; a requested platform with
@@ -20,7 +20,7 @@ no entries is an error. Without `--assets-manifest`, scaffolding does not use
 the downloader. iOS `--scaffold-only` with a manifest can still fetch those
 assets, but does not install tools or fetch Carthage dependencies. An existing
 project can use the same options to fill missing assets without regenerating
-the native scaffold; an existing desktop_setup-owned iOS scaffold may still
+the native scaffold; an existing mobile_setup-owned iOS scaffold may still
 resume Xcode generation when `--scaffold-only` is not given.
 
 Manifest example (placeholder URL, digest and size; replace all three with
@@ -60,13 +60,13 @@ values for the actual asset):
   credentials or query strings, and redirects must remain HTTPS. Use only
   reviewed manifests from trusted project sources.
 - Verified files are cached by SHA-256 in
-  `_build/desktop_setup/setup-assets`. A second setup works from that cache
+  `_build/mobile_setup/setup-assets`. A second setup works from that cache
   if its bytes still verify. Partial/incorrect downloads are not promoted.
   A symlink or an existing file with different bytes at a destination causes
   an error, not an overwrite. Back up or remove obsolete assets explicitly
   before retrying, and avoid editing the same native tree concurrently.
 - For Turso, continue using the separate manifest-verified runtime workflow
-  (`desktop.runtime.stage` on Android and the staged XCFramework on iOS);
+  (`mobile.runtime.stage` on Android and the staged XCFramework on iOS);
   the optional downloader does not replace that profile validation.
 
 The repository still contains the legacy bundled runtimes. A maintainer must

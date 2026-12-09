@@ -19,9 +19,9 @@ selector and manifest value remain compatible.
 From the host Mix project, use:
 
 ```sh
-mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest
-mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile exqlite
-mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile turso --destination native/iphone --json
+mix mobile.setup.ios.runtime --manifest /path/to/ios-runtime.manifest
+mix mobile.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile exqlite
+mix mobile.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --profile turso --destination native/iphone --json
 ```
 
 Unless `--profile` is supplied, the selector reads the host project's build
@@ -47,13 +47,13 @@ not overwrite the legacy XCFramework or erase any previous packages.
 For a new XcodeGen project:
 
 ```sh
-mix desktop.setup.ios --scaffold-only
-mix desktop.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --configure-xcodegen
-mix desktop.setup.ios
+mix mobile.setup.ios --scaffold-only
+mix mobile.setup.ios.runtime --manifest /path/to/ios-runtime.manifest --configure-xcodegen
+mix mobile.setup.ios
 ```
 
 `--configure-xcodegen` changes only the runtime dependency block in an
-unchanged desktop_setup-owned scaffold, updates its marker, and can select a
+unchanged mobile_setup-owned scaffold, updates its marker, and can select a
 different profile before Xcode generation. It does not edit an existing
 `.xcodeproj`. For a handwritten/generated Xcode project, add the printed
 framework references to the target as **Do Not Embed** and remove the

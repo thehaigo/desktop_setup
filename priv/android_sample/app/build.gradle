@@ -67,7 +67,7 @@ def expectedRuntimeSourcePaths = [
 
 def runtimeSelectionFile = new File(project.rootDir, ".desktop-runtime/selection.properties")
 if (!runtimeSelectionFile.isFile() || Files.isSymbolicLink(runtimeSelectionFile.toPath())) {
-    throw new GradleException("No verified Android runtime is staged. Run mix desktop.runtime.stage first.")
+    throw new GradleException("No verified Android runtime is staged. Run mix mobile.runtime.stage first.")
 }
 
 def runtimeSelection = readStrictFields(runtimeSelectionFile)

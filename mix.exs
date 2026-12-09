@@ -1,14 +1,14 @@
-defmodule DesktopSetup.MixProject do
+defmodule MobileSetup.MixProject do
   use Mix.Project
 
   @version "0.2.0"
-  @source_url "https://github.com/thehaigo/desktop_setup"
+  @source_url "https://github.com/thehaigo/mobile_setup"
 
   def project do
     [
-      app: :desktop_setup,
+      app: :mobile_setup,
       version: @version,
-      description: "Setup Library for Multiplatform Dev kit ElixirDesktop",
+      description: "elixir-mobile native tooling for Phoenix on iOS and Android",
       elixir: "~> 1.16",
       package: package(),
       elixirc_paths: elixirc_paths(Mix.env()),

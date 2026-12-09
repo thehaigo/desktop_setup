@@ -1,4 +1,4 @@
-defmodule DesktopSetup.Util do
+defmodule MobileSetup.Util do
   def get_host_project_config(parsed_args, current_path \\ File.cwd!()) do
     # Define some paths for the host project
     current_path = Path.expand(current_path)

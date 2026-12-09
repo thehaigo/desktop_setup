@@ -62,9 +62,9 @@ if [ ! -d "deps/desktop" ]; then
 fi
 
 if grep -q ":ecto_sqlite3" mix.exs; then
-  # desktop_setup is a dev-only host dependency; keep its Mix task available
+  # mobile_setup is a dev-only host dependency; keep its Mix task available
   # while compiling the converted SQLite migrations before the prod release.
-  MIX_ENV=dev mix desktop.migrations.convert || exit $?
+  MIX_ENV=dev mix mobile.migrations.convert || exit $?
 fi
 
 mix compile
@@ -79,7 +79,7 @@ mix release --path "$REL_DIR"
 [ -d "$REL_DIR" ] || { echo "Release dir not found: $REL_DIR"; exit 1; }
 
 # Remove only the host-built Turso NIF from the iOS release payload.
-MIX_ENV=dev MIX_TARGET=ios mix desktop.ios.release_assets --release-dir "$REL_DIR"
+MIX_ENV=dev MIX_TARGET=ios mix mobile.ios.release_assets --release-dir "$REL_DIR"
 
 cd "$REL_DIR"
 APP_ARCHIVE_STAGE="$(mktemp -d "$APP_ARCHIVE_DIR/.desktop-app-archive-stage.XXXXXX")"

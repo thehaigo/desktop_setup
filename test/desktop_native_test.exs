@@ -1,8 +1,8 @@
-defmodule DesktopSetup.UtilTest do
+defmodule MobileSetup.UtilTest do
   use ExUnit.Case, async: true
 
   test "infers the host app namespace from its Mix project module" do
-    root = DesktopSetup.Test.TempDir.create!("desktop-setup-util")
+    root = MobileSetup.Test.TempDir.create!("desktop-setup-util")
     on_exit(fn -> File.rm_rf!(root) end)
 
     mix_file = Path.join(root, "mix.exs")
@@ -13,6 +13,6 @@ defmodule DesktopSetup.UtilTest do
     end
     """)
 
-    assert DesktopSetup.Util.infer_app_namespace(mix_file) == "SampleHost"
+    assert MobileSetup.Util.infer_app_namespace(mix_file) == "SampleHost"
   end
 end
