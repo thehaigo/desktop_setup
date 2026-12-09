@@ -40,6 +40,40 @@ defmodule MobileSetup.InstallTursoTransitionTest do
     assert File.read!(fixture.legacy_database_path) == "existing SQLite bytes"
   end
 
+  test "mobile.install adds the patched Saxy override exactly once to an existing scaffold" do
+    fixture = install_fixture!()
+    on_exit(fn -> File.rm_rf!(fixture.root) end)
+
+    # A comment mentioning the old dependency is not a declaration.
+    File.write!(fixture.mix_path, "\n# {:saxy, \"~> 1.4.0\"}\n", [:append])
+    override = ~s({:saxy, "~> 1.7.0", override: true})
+
+    run_install!(fixture.root, @turso_install_args)
+    assert File.read!(fixture.mix_path) =~ override
+
+    run_install!(fixture.root, @turso_install_args)
+    assert length(:binary.matches(File.read!(fixture.mix_path), override)) == 1
+  end
+
+  test "mobile.install leaves a user's explicitly declared Saxy dependency alone" do
+    fixture = install_fixture!()
+    on_exit(fn -> File.rm_rf!(fixture.root) end)
+
+    explicit_dep = ~s({:saxy, "~> 1.8", override: true})
+    original = File.read!(fixture.mix_path)
+
+    File.write!(
+      fixture.mix_path,
+      String.replace(original, "{:desktop,", "#{explicit_dep},\n      {:desktop,")
+    )
+
+    run_install!(fixture.root, @turso_install_args)
+
+    updated = File.read!(fixture.mix_path)
+    assert updated =~ explicit_dep
+    assert length(:binary.matches(updated, "{:saxy,")) == 1
+  end
+
   test "mobile.install accepts the untouched Phoenix context module on first Turso setup" do
     fixture = install_fixture!()
     on_exit(fn -> File.rm_rf!(fixture.root) end)

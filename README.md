@@ -67,6 +67,17 @@ Generation uses the locally installed `phx_new` with dependency installation and
 
 The defaults retain Phoenix's mailer and LiveDashboard options. To omit only those optional components, pass `--no-mailer` and/or `--no-dashboard` explicitly. `mobile.new` checks the installed `phx_new` help before creating files and refuses a requested flag that this local generator does not support. These flags do not disable LiveView, HTML, esbuild, or Tailwind, so the normal web/JavaScript asset workflow remains generated.
 
+### Generated dependency security
+
+Both D-Bus dependencies pulled in by Desktop (`ex_sni` and `ex_dbus`) limit Saxy to
+1.4.x. The generator adds `{:saxy, "~> 1.7.0", override: true}` so new apps use
+the release that fixes the [three Saxy advisories](https://hex.pm/packages/saxy/advisories).
+This keeps the upstream Linux tray dependencies rather than dropping them.
+
+For an existing generated app, rerun `mix mobile.install` to add the override.
+If the app already declares Saxy directly, the installer preserves that entry;
+review it manually and ensure it resolves to a fixed version.
+
 ### Turso database (local, unpublished integration)
 
 Turso uses the official Rust Turso engine through the local `turso_ex` Ecto adapter. `turso_ex` and its prebuilt iOS archive packages are not published to Hex, so Turso generation requires an explicit local checkout path; no unavailable version pin or developer-specific absolute path is written by default. Turso scaffolding is currently iOS-only because Android does not have matching Turso NIF assets.

@@ -9,6 +9,8 @@ defmodule Mix.Tasks.Mobile.Install do
   """
   use Mix.Task
 
+  @deps_list_start ~r/defp deps do\n    \[\n/
+
   @shortdoc "Setup elixir-mobile app"
   def run(args) do
     {parsed_args, positional, invalid} =
@@ -522,10 +524,12 @@ defmodule Mix.Tasks.Mobile.Install do
 
         String.replace(
           config_body,
-          ~r/defp deps do\n    \[\n/,
+          @deps_list_start,
           "defp deps do\n    \[\n       {:desktop, \"~> 1.5\"}, \n{:wx, \"~> 1.1\", hex: :bridge, targets: [:android, :ios]},\n {:plug_crypto, github: \"thehaigo/plug_crypto\", override: true},\n #{if database == :sqlite, do: "{:exqlite, github: \"elixir-desktop/exqlite\", override: true},\n", else: ""}"
         )
       end
+
+    config_body = ensure_patched_saxy_dependency!(config_body)
 
     updated_config_body =
       if database == :turso do
@@ -554,6 +558,37 @@ defmodule Mix.Tasks.Mobile.Install do
           {output, status} -> raise "mix deps.get failed with exit status #{status}: #{output}"
         end
       end
+    end
+  end
+
+  defp ensure_patched_saxy_dependency!(contents) do
+    # Both ex_sni and ex_dbus pin Saxy below 1.5. Keep their tray integration,
+    # but let the host app resolve the patched 1.7.x release.
+    {_, declared?} =
+      contents
+      |> Code.string_to_quoted!()
+      |> Macro.prewalk(false, fn
+        {:saxy, _} = entry, _ -> {entry, true}
+        {:{}, _, [:saxy | _]} = entry, _ -> {entry, true}
+        node, declared? -> {node, declared?}
+      end)
+
+    if declared? do
+      contents
+    else
+      updated =
+        Regex.replace(
+          @deps_list_start,
+          contents,
+          fn opening -> opening <> ~s(      {:saxy, "~> 1.7.0", override: true},\n) end,
+          global: false
+        )
+
+      if updated == contents do
+        Mix.raise("Could not locate deps in mix.exs to add the patched Saxy dependency.")
+      end
+
+      updated
     end
   end
 

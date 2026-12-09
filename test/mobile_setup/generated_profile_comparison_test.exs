@@ -27,6 +27,11 @@ defmodule MobileSetup.GeneratedProfileComparisonTest do
     assert File.read!(Path.join(sqlite, ".desktop-runtime-profile")) ==
              New.runtime_profile_contents(%{database: :sqlite})
 
+    for app <- [no_db, sqlite] do
+      assert File.read!(Path.join(app, "mix.exs")) =~
+               ~s({:saxy, "~> 1.7.0", override: true})
+    end
+
     no_db_assets = web_assets(no_db)
     sqlite_assets = web_assets(sqlite)
 
