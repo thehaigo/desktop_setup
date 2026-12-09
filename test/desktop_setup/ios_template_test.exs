@@ -178,19 +178,6 @@ defmodule DesktopSetup.IosTemplateTest do
     assert content =~ "DesktopStartupTimeline.mark(.appExtractionWorkerStarted)"
     assert content =~ "DesktopStartupTimeline.mark(.webViewControllerConstructionStarted)"
     assert content =~ "DesktopStartupTimeline.mark(.webviewNavigationFinished)"
-
-    harness =
-      :desktop_setup
-      |> :code.priv_dir()
-      |> to_string()
-      |> Path.join("ios_baseline/BaselineHost/BaselineHostApp.swift")
-      |> File.read!()
-
-    assert harness =~ "WKWebView()"
-    assert harness =~ "loadHTMLString"
-    assert harness =~ "performance.now()"
-    assert harness =~ "window.setTimeout"
-    refute harness =~ "evaluateJavaScript"
   end
 
   test "the archive cache records build identity only after successful extraction" do

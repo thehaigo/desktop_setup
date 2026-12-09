@@ -2,6 +2,7 @@ defmodule DesktopSetup.Devex.Deploy do
   @moduledoc false
 
   alias DesktopSetup.Devex.{CommandRunner, DeployProfile}
+  alias DesktopSetup.Devex.Deploy.IosArtifact
 
   @switches [
     app: [:string, :keep],
@@ -14,36 +15,6 @@ defmodule DesktopSetup.Devex.Deploy do
     confirm_upload: [:string, :keep],
     plan: [:boolean, :keep]
   ]
-
-  # Inspect the top-level bundle only. Do not unpack the archive to disk.
-  @ipa_identity ~S"""
-  import plistlib, re, sys, zipfile
-  with zipfile.ZipFile(sys.argv[1]) as archive:
-      matches = [i for i in archive.infolist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", i.filename)]
-      if len(matches) != 1 or matches[0].file_size > 1024 * 1024:
-          sys.exit(1)
-      info = plistlib.loads(archive.read(matches[0]))
-      if info.get("CFBundlePackageType") != "APPL":
-          sys.exit(1)
-      print(info["CFBundleIdentifier"])
-  """
-
-  # Never pass through an Xcode configured upload destination from a build.
-  @export_options ~S"""
-  import plistlib, sys
-  with open(sys.argv[1], "rb") as source:
-      raw = source.read(1024 * 1024 + 1)
-  if len(raw) > 1024 * 1024:
-      sys.exit(1)
-  options = plistlib.loads(raw)
-  if options.get("destination", "export") != "export":
-      sys.exit(1)
-  if options.get("method") not in ("app-store", "app-store-connect"):
-      sys.exit(1)
-  options["destination"] = "export"
-  with open(sys.argv[2], "xb") as target:
-      plistlib.dump(options, target)
-  """
 
   def execute(args, cwd, runner \\ &run_tool/2) do
     with {:ok, options} <- parse(args),
@@ -164,8 +135,8 @@ defmodule DesktopSetup.Devex.Deploy do
 
       {:ok,
        [
-         {"App Store export options (export only)", "python3",
-          ["-I", "-c", @export_options, options, local_options], cwd},
+         {"App Store export options (export only)",
+          {:ios_export_options, options, local_options}},
          {"xcode archive", "xcodebuild",
           [
             selector,
@@ -265,12 +236,21 @@ defmodule DesktopSetup.Devex.Deploy do
       "NANA_API_BASE_URL=#{profile["api_base_url"]}"
     ]
 
-    Enum.reduce_while(steps, :ok, fn {stage, executable, args, cwd}, _ ->
-      case tool(runner, stage, "/usr/bin/env", env ++ [executable | args], cwd) do
-        {:ok, _} -> {:cont, :ok}
+    Enum.reduce_while(steps, :ok, fn step, _ ->
+      case run_build_step(step, env, runner) do
+        :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
     end)
+  end
+
+  defp run_build_step({_stage, {:ios_export_options, source, output}}, _env, runner),
+    do: IosArtifact.stage_export_options(source, output, runner)
+
+  defp run_build_step({stage, executable, args, cwd}, env, runner) do
+    with {:ok, _} <- tool(runner, stage, "/usr/bin/env", env ++ [executable | args], cwd) do
+      :ok
+    end
   end
 
   defp pin_workspace(cwd, name, profile) do
@@ -364,17 +344,9 @@ defmodule DesktopSetup.Devex.Deploy do
     end
   end
 
-  defp inspect_artifact("ios", path, profile, cwd, runner) do
-    with {:ok, observed} <-
-           tool(
-             runner,
-             "IPA bundle inspection",
-             "python3",
-             ["-I", "-c", @ipa_identity, path],
-             cwd
-           ),
-         :ok <- check_id(observed, profile) do
-      :ok
+  defp inspect_artifact("ios", path, profile, _cwd, runner) do
+    with {:ok, observed} <- IosArtifact.bundle_id(path, runner) do
+      check_id(observed, profile)
     end
   end
 
@@ -517,7 +489,7 @@ defmodule DesktopSetup.Devex.Deploy do
 
   defp tool(runner, stage, executable, args, cwd, statuses \\ [0]) do
     capture? =
-      stage in ["IPA bundle inspection", "AAB package inspection", "AAB signature validation"]
+      stage in ["AAB package inspection", "AAB signature validation"]
 
     command = %{executable: executable, args: args, cwd: cwd, capture_output?: capture?}
 
@@ -534,7 +506,9 @@ defmodule DesktopSetup.Devex.Deploy do
   end
 
   defp run_tool(%{capture_output?: true} = command, timeout) do
-    case CommandRunner.run_capture_bounded(command, timeout, 256, 65_536) do
+    {lines, bytes} = Map.get(command, :capture_limit, {256, 65_536})
+
+    case CommandRunner.run_capture_bounded(command, timeout, lines, bytes) do
       {:ok, code, output, %{"truncated" => false}} -> {:ok, code, output}
       _ -> {:error, :capture_failed}
     end

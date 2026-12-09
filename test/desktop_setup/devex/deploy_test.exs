@@ -3,6 +3,7 @@ defmodule DesktopSetup.Devex.DeployTest do
 
   alias DesktopSetup.Devex.{CommandRunner, Deploy}
 
+  @macos :os.type() == {:unix, :darwin}
   @app_id "com.example.phone.stg"
   @ios ["--app", "phone", "--os", "ios", "--env", "stg"]
   @android ["--app", "phone", "--os", "android", "--env", "stg"]
@@ -35,7 +36,8 @@ defmodule DesktopSetup.Devex.DeployTest do
 
     File.mkdir!(root)
     File.write!(Path.join(root, "deploy.yml"), @config)
-    File.write!(Path.join(root, "candidate.ipa"), "signed ipa fixture")
+    write_ipa(Path.join(root, "candidate.ipa"))
+    write_export_options(root)
     File.write!(Path.join(root, "candidate.aab"), "signed aab fixture")
     File.write!(Path.join(root, "play.json"), "fake")
     on_exit(fn -> File.rm_rf!(root) end)
@@ -116,22 +118,20 @@ defmodule DesktopSetup.Devex.DeployTest do
              Deploy.execute(ios_upload(String.duplicate("0", 64)), root, no_tools)
   end
 
+  @tag skip: not @macos
   test "iOS verifies identifier then validates and uploads identical staged bytes", %{root: root} do
     bytes = File.read!(Path.join(root, "candidate.ipa"))
 
-    runner = fn %{executable: executable, args: args, cwd: cwd}, _timeout ->
-      if executable == "python3" do
-        assert File.read!(List.last(args)) == bytes
-        send(self(), {:ipa, List.last(args)})
-        {:ok, 0, @app_id <> "\n"}
-      else
-        assert executable == "xcrun"
-        ["altool", action, "-f", path | _] = args
+    runner = fn
+      %{executable: "xcrun", args: ["altool", action, "-f", path | _], cwd: cwd}, _timeout ->
         assert File.read!(path) == bytes
         assert Path.dirname(path) == cwd
+        refute Enum.any?(File.ls!(cwd), &String.ends_with?(&1, ".plist"))
         send(self(), {action, path})
         {:ok, 0, "output that must not be returned"}
-      end
+
+      command, timeout ->
+        run_local_ios_tool(command, timeout)
     end
 
     digest = hash(bytes)
@@ -140,25 +140,25 @@ defmodule DesktopSetup.Devex.DeployTest do
     assert result["status"] == "uploaded"
     refute result["store_processing_verified"]
     refute inspect(result) =~ "output that must not be returned"
-    assert_receive {:ipa, path}
-    assert_receive {"--validate-app", ^path}
+    assert_receive {"--validate-app", path}
     assert_receive {"--upload-app", ^path}
     refute File.exists?(path)
   end
 
+  @tag skip: not @macos
   test "wrong identifiers, failed validation and changed staged bytes prevent iOS upload", %{
     root: root
   } do
-    digest = hash(File.read!(Path.join(root, "candidate.ipa")))
+    candidate = Path.join(root, "candidate.ipa")
 
     for mode <- [:wrong_id, :failure, :mutate] do
+      if mode == :wrong_id,
+        do: write_ipa(candidate, "com.example.other"),
+        else: write_ipa(candidate)
+
+      digest = hash(File.read!(candidate))
+
       runner = fn
-        %{executable: "python3"}, _ when mode == :wrong_id ->
-          {:ok, 0, "com.example.other"}
-
-        %{executable: "python3"}, _ ->
-          {:ok, 0, @app_id}
-
         %{args: ["altool", "--validate-app" | _]}, _ when mode == :failure ->
           {:ok, 5, "SENSITIVE"}
 
@@ -167,12 +167,15 @@ defmodule DesktopSetup.Devex.DeployTest do
           File.write!(file, "wrong artifact")
           {:ok, 0, ""}
 
-        _, _ ->
-          flunk("upload must not occur")
+        command, timeout ->
+          run_local_ios_tool(command, timeout)
       end
 
       assert {:error, message} = Deploy.execute(ios_upload(digest), root, runner)
       refute message =~ "SENSITIVE"
+
+      if mode == :wrong_id,
+        do: assert(message =~ "Artifact app identifier does not match")
     end
   end
 
@@ -223,45 +226,67 @@ defmodule DesktopSetup.Devex.DeployTest do
              Deploy.execute(android_upload(hash(bytes)), root, bad_signature)
   end
 
+  @tag skip: not @macos
   test "iOS builds in a pinned checkout and rejects plist upload destination before archiving", %{
     root: root
   } do
     args = @ios ++ ~w(--action build --output out)
 
     runner = fn
-      %{executable: "/usr/bin/env", args: args}, _ ->
-        assert "MIX_ENV=prod" in args
-        assert "NANA_API_BASE_URL=https://stg.example.com" in args
-
+      %{executable: "/usr/bin/env", args: argv} = command, timeout ->
         cond do
-          "python3" in args ->
+          "/usr/bin/unzip" in argv ->
+            run_local_ios_tool(command, timeout)
+
+          "archive" in argv ->
+            assert "MIX_ENV=prod" in argv
+            assert "NANA_API_BASE_URL=https://stg.example.com" in argv
             {:ok, 0, ""}
 
-          "archive" in args ->
-            {:ok, 0, ""}
+          "-exportArchive" in argv ->
+            export_dir = arg_value(argv, "-exportPath")
+            export_options = arg_value(argv, "-exportOptionsPlist")
 
-          "-exportArchive" in args ->
-            export_dir = arg_value(args, "-exportPath")
+            assert export_options == Path.join(root, "out/ExportOptions.plist")
 
-            assert arg_value(args, "-exportOptionsPlist") ==
-                     Path.join(root, "out/ExportOptions.plist")
+            assert {"export", 0} =
+                     System.cmd("/usr/bin/plutil", [
+                       "-extract",
+                       "destination",
+                       "raw",
+                       "-n",
+                       "-o",
+                       "-",
+                       export_options
+                     ])
+
+            assert {"keep-this-value", 0} =
+                     System.cmd("/usr/bin/plutil", [
+                       "-extract",
+                       "note",
+                       "raw",
+                       "-n",
+                       "-o",
+                       "-",
+                       export_options
+                     ])
 
             File.mkdir_p!(export_dir)
-            File.write!(Path.join(export_dir, "fresh.ipa"), "new archive")
+            write_ipa(Path.join(export_dir, "fresh.ipa"))
             {:ok, 0, ""}
         end
 
-      %{executable: "python3", args: args}, _ ->
-        assert File.read!(List.last(args)) == "new archive"
-        {:ok, 0, @app_id}
+      command, timeout ->
+        run_local_ios_tool(command, timeout)
     end
 
     assert {:ok, %{"status" => "built", "artifact" => output, "sha256" => digest}} =
              Deploy.execute(args, root, runner)
 
-    assert File.read!(output) == "new archive"
-    assert digest == hash("new archive")
+    assert File.read!(output) == File.read!(Path.join(root, "out/export/fresh.ipa"))
+    assert digest == hash(File.read!(output))
     refute File.exists?(Path.join(root, ".desktop-deploy-lock"))
+    refute Enum.any?(File.ls!(Path.dirname(output)), &String.starts_with?(&1, ".desktop-deploy-"))
 
     no_tools = fn _, _ -> flunk("unsafe workspace ran a tool") end
 
@@ -272,14 +297,17 @@ defmodule DesktopSetup.Devex.DeployTest do
                no_tools
              )
 
-    denied = fn %{args: argv}, _ ->
-      assert "python3" in argv
-      refute "xcodebuild" in argv
-      {:ok, 1, "blocked destination=upload"}
-    end
+    write_export_options(root, "<key>destination</key><string>upload</string>")
 
     assert {:error, "App Store export options" <> _} =
-             Deploy.execute(@ios ++ ~w(--action build --output denied), root, denied)
+             Deploy.execute(
+               @ios ++ ~w(--action build --output denied),
+               root,
+               &run_local_ios_tool/2
+             )
+
+    refute File.exists?(Path.join(root, "denied/ExportOptions.plist"))
+    assert File.ls!(Path.join(root, "denied")) == []
   end
 
   test "Gradle release task refuses existing output, otherwise stages a checked AAB", %{
@@ -330,37 +358,133 @@ defmodule DesktopSetup.Devex.DeployTest do
              )
   end
 
-  test "iOS plist preflight rejects upload with the actual local Python script", %{root: root} do
-    python = System.find_executable("python3")
-
-    if python do
-      plist = Path.join(root, "native/ios/ExportOptions.plist")
-      File.mkdir_p!(Path.dirname(plist))
-
-      File.write!(plist, """
-      <?xml version="1.0" encoding="UTF-8"?>
-      <plist version="1.0"><dict>
-        <key>method</key><string>app-store-connect</string>
-        <key>destination</key><string>upload</string>
-      </dict></plist>
-      """)
-
-      runner = fn
-        %{executable: "/usr/bin/env", args: args, cwd: cwd}, timeout ->
-          assert "python3" in args
-          refute "xcodebuild" in args
-
-          CommandRunner.run_quiet(%{executable: "/usr/bin/env", args: args, cwd: cwd}, timeout)
-
-        _, _ ->
-          flunk("only the local plist check may run")
-      end
+  @tag skip: not @macos
+  test "iOS export options reject oversized, wrong method and non-string values", %{root: root} do
+    for {options, index} <-
+          Enum.with_index([
+            {"ad-hoc", ""},
+            {"app-store", "<key>destination</key><false/>"},
+            {"app-store-connect", String.duplicate(" ", 1_048_577)}
+          ]) do
+      {method, extra} = options
+      write_export_options(root, extra, method)
 
       assert {:error, "App Store export options" <> _} =
-               Deploy.execute(@ios ++ ~w(--action build --output preflight), root, runner)
+               Deploy.execute(
+                 @ios ++ ~w(--action build --output) ++ ["invalid-#{index}"],
+                 root,
+                 &run_local_ios_tool/2
+               )
 
-      refute File.exists?(Path.join(root, "preflight/ExportOptions.plist"))
+      assert File.ls!(Path.join(root, "invalid-#{index}")) == []
     end
+  end
+
+  test "duplicate or oversized top-level IPA plists are rejected before extraction", %{root: root} do
+    ipa = Path.join(root, "candidate.ipa")
+    no_tools = fn _, _ -> flunk("invalid IPA must not start an external tool") end
+    original = bundle_plist(@app_id)
+
+    for entries <- [
+          [
+            {~c"Payload/First.app/Info.plist", original},
+            {~c"Payload/Second.app/Info.plist", original}
+          ],
+          [{~c"Payload/First.app/Info.plist", String.duplicate(" ", 1_048_577)}],
+          [{~c"Payload/First.app/Watch/Companion.app/Info.plist", original}]
+        ] do
+      create_ipa(ipa, entries)
+
+      assert {:error, "IPA bundle inspection failed" <> _} =
+               Deploy.execute(ios_upload(hash(File.read!(ipa))), root, no_tools)
+    end
+  end
+
+  @tag skip: not @macos
+  test "IPA supports binary plists and literal glob characters, rejects non-app bundle types", %{
+    root: root
+  } do
+    plist = Path.join(root, "binary.plist")
+    ipa = Path.join(root, "candidate.ipa")
+
+    for type <- ["APPL", @app_id] do
+      File.write!(plist, bundle_plist(@app_id, type))
+      {_, 0} = System.cmd("/usr/bin/plutil", ["-convert", "binary1", plist])
+
+      create_ipa(ipa, [
+        {~c"Payload/Special [QA]*?.app/Info.plist", File.read!(plist)},
+        {~c"Payload/Special [QA]*?.app/Watch/Companion.app/Info.plist",
+         bundle_plist("com.example.watch")}
+      ])
+
+      runner = fn
+        %{executable: "xcrun", args: ["altool", flag | _]}, _ ->
+          assert type == "APPL"
+          send(self(), flag)
+          {:ok, 0, ""}
+
+        command, timeout ->
+          run_local_ios_tool(command, timeout)
+      end
+
+      if type == "APPL" do
+        assert {:ok, %{"status" => "uploaded"}} =
+                 Deploy.execute(ios_upload(hash(File.read!(ipa))), root, runner)
+
+        assert_receive "--validate-app"
+        assert_receive "--upload-app"
+      else
+        assert {:error, "IPA bundle inspection failed" <> _} =
+                 Deploy.execute(ios_upload(hash(File.read!(ipa))), root, runner)
+      end
+    end
+  end
+
+  defp run_local_ios_tool(%{executable: executable, args: args} = command, timeout) do
+    assert executable == "/usr/bin/plutil" or
+             (executable == "/usr/bin/env" and "/usr/bin/unzip" in args)
+
+    assert timeout == 15
+    {lines, bytes} = command.capture_limit
+    assert command.capture_output?
+
+    case CommandRunner.run_capture_bounded(command, timeout, lines, bytes) do
+      {:ok, code, output, %{"truncated" => false}} -> {:ok, code, output}
+      _ -> {:error, :capture_failed}
+    end
+  end
+
+  defp write_export_options(root, extra \\ "", method \\ "app-store-connect") do
+    path = Path.join(root, "native/ios/ExportOptions.plist")
+    File.mkdir_p!(Path.dirname(path))
+
+    File.write!(
+      path,
+      plist_dict(
+        "<key>method</key><string>#{method}</string><key>note</key><string>keep-this-value</string>#{extra}"
+      )
+    )
+  end
+
+  defp write_ipa(path, id \\ @app_id),
+    do: create_ipa(path, [{~c"Payload/Example.app/Info.plist", bundle_plist(id)}])
+
+  defp bundle_plist(id, type \\ "APPL"),
+    do:
+      plist_dict(
+        "<key>CFBundleIdentifier</key><string>#{id}</string><key>CFBundlePackageType</key><string>#{type}</string>"
+      )
+
+  defp plist_dict(entries) do
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <plist version="1.0"><dict>#{entries}</dict></plist>
+    """
+  end
+
+  defp create_ipa(path, entries) do
+    {:ok, {_, bytes}} = :zip.create(~c"sample.ipa", entries, [:memory])
+    File.write!(path, bytes)
   end
 
   defp ios_upload(hash),

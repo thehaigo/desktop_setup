@@ -292,7 +292,8 @@ mix desktop.deploy --app phone --os ios --env stg --action upload --artifact /tm
 mix desktop.deploy --app phone --os ios --env stg --action upload --artifact /tmp/phone-ios-stg-build/app.ipa --sha256 "$ARTIFACT_SHA256" --confirm-upload phone-ios-stg
 ```
 
-- **iOS / iPadOS:** Xcode CLI (`xcrun altool`) and Python 3 are needed. Set
+- **iOS / iPadOS:** Xcode CLI (`xcrun altool`) and macOS system tools (`plutil` and
+  `unzip`) are needed. Set
   `ASC_KEY_ID` and `ASC_ISSUER_ID`, and install the App Store Connect team API
   key in altool's standard private-key search location (for example
   `~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8`). Create the matching app
@@ -350,7 +351,7 @@ mix desktop.logs --os ios --device SIMULATOR_UDID --process APP_PROCESS --raw
 
 The iOS command requires the app process name explicitly via `--process`; its unified-log query is filtered by process name, not PID. Android requires `--pid` and uses logcat's PID filter. Both require an explicit target and do not enumerate devices. iOS can further narrow unified logs with exact `--subsystem` and `--category` matches. A PID observed in a parsed record is represented only by a one-way correlation hash; it is not an iOS query filter. Remove `--plan` to run the finite retrieval. iOS asks for the previous five minutes; Android asks for the selected PID's most recent `--lines` records in the device log buffer (the elapsed age depends on buffer activity). Both platforms default to 1,000 lines and a 1 MiB output cap. `--lines` accepts 1 through 100,000, `--max-bytes` accepts 1 through 1,048,576, and `--timeout-seconds` defaults to 30 and accepts at most 300. Retrieval stops when the command ends, either output cap is reached, or the timeout expires; reaching a cap terminates the local command process group. On timeout or cap, cleanup sends TERM and then KILL if the group has not exited, allowing up to two 2-second cleanup windows. Follow mode is unsupported.
 
-By default, stdout contains one JSON result with bounded structured log records. Common authorization, cookie, bearer, token, password, and API-key forms are redacted. Timestamps retain their source value without timezone inference; correlation IDs are hashed. Source labels require a recognized OS tag or an allowlisted native lifecycle marker. Phoenix-looking text and self-reported source fields remain `unknown` until an independently verified producer is added. Redaction covers common credential patterns and is not a general guarantee that arbitrary log text contains no sensitive information. Use `--raw` only when you explicitly need the bounded unmodified capture on stderr; raw output may contain secrets, while the JSON result remains sanitized. No log artifact is persisted. Fake `adb` and `xcrun` CLI fixtures verify target selection, sanitization, raw opt-in, caps, failure, timeout, and JSON shape. Dedicated iOS Simulator and Android AVD smokes have run the real `desktop.run` install/launch and `desktop.logs` retrieval; an Android 35 AVD also completed a real three-sample `desktop.baseline` run. Android evidence is emulator-only, and physical Android retrieval remains unverified. The baseline is a single debug artifact's diagnostic measurement, not evidence of an optimization. Target-specific gaps are stated alongside these command limits.
+By default, stdout contains one JSON result with bounded structured log records. Common authorization, cookie, bearer, token, password, and API-key forms are redacted. Timestamps retain their source value without timezone inference; correlation IDs are hashed. Source labels require a recognized OS tag or an allowlisted native lifecycle marker. Phoenix-looking text and self-reported source fields remain `unknown` until an independently verified producer is added. Redaction covers common credential patterns and is not a general guarantee that arbitrary log text contains no sensitive information. Use `--raw` only when you explicitly need the bounded unmodified capture on stderr; raw output may contain secrets, while the JSON result remains sanitized. No log artifact is persisted. Fake `adb` and `xcrun` CLI fixtures verify target selection, sanitization, raw opt-in, caps, failure, timeout, and JSON shape. Dedicated iOS Simulator and Android AVD smokes have run the real `desktop.run` install/launch and `desktop.logs` retrieval. Android evidence is emulator-only, and physical Android retrieval remains unverified. Target-specific gaps are stated alongside these command limits.
 
 ### Development BEAM bundle and control plan
 
@@ -441,42 +442,12 @@ MIX_ENV=dev mix desktop.dev.iex \
 
 The host fixtures exercise the CLI plan, bundle staging seams, and a synthetic target exchange over pinned TLS on `127.0.0.1`. They do not demonstrate connection to an installed app or device-side runtime identity; both remain unverified until a target-specific acceptance run.
 
-### Reusable iOS and Android baselines
+### Optional performance and acceptance tools
 
-Use `mix desktop.baseline` to repeat launch and LiveView event measurements against one explicit target. The iOS and Android input contracts and platform limits are documented in the [iOS Simulator guide](docs/ios-simulator-baseline.md) and [Android guide](docs/android-baseline.md).
-
-For one disposable no-database Android app acceptance run, use the local harness from the `desktop_setup` checkout. It generates a unique app, installs the LiveView WebView fixture, runs host checks, stages a previously packaged Android runtime, builds the release archive and APK, verifies runtime and APK identity, measures three UI samples, runs the app and captures bounded sanitized logs, then removes its exact package from the selected target:
-
-```bash
-python3 devtools/fresh_app_acceptance.py \
-  --device ADB_SERIAL \
-  --runtime-manifest /path/to/android-runtime.manifest \
-  --runtime-source-root /path/to/runtimes \
-  --output-dir /private/tmp/desktop-fresh-acceptance-run
-```
-
-The output directory must be new and its parent must exist. The record keeps per-stage `pass` / `fail` / `not_run`, selected-source and artifact hashes, and toolchain identity. It verifies manifest-listed runtime artifact hashes on initial use and again on resume. It stores only a hash of the target serial and no process IDs or raw command output. The raw `baseline.json` is retained inside the mode-0700 run directory for evidence. To retry a known failed stage with the same source, runtime manifest, toolchain, and target, pass `--resume /path/to/that-run`. An interrupted `running` stage or unowned target install blocks resume for manual inspection. `--plan` writes the stage list with every execution stage `not_run`; it does not invoke Mix tasks or ADB.
-
-This first integrated lane targets Android only and requires the existing runtime package artifacts. The 3-sample launch/event values are harness-to-visible timings: they include ADB actions, UI hierarchy dumps, and up-to-250ms UIAutomator polling waits. They are not isolated Phoenix, WebView, or rendering timings, and do not demonstrate an optimization. Host-test results and target-side verification limits are stated above.
-
-For a controlled iOS package comparison, `mix desktop.baseline.compare` requires two Release `.app` artifacts with the same bundle ID and exact native executable but different `app.zip` contents. It runs four interleaved trials per artifact and records each trial plus a comparison summary. The [iOS Simulator guide](docs/ios-simulator-baseline.md) describes the command, cleanup, and measurement limits.
-
-```bash
-mix desktop.baseline --os ios --device SIMULATOR_UDID \
-  --artifact /path/to/YourApp.app --app-id com.example.yourapp \
-  --build-mode debug --source-revision a1b2c3d --samples 3 \
-  --order initial-then-relaunch --output-dir ./artifacts/baseline-001 \
-  --ready-label "LiveView ready" --action-label "Increment" \
-  --response-before 0 --response-after 1 --state-semantics reset_on_launch --plan
-```
-
-Remove `--plan` to run. It refuses an already installed target bundle, installs the selected artifact without a replace option, drives the configured ready/action labels, and removes the exact target bundle after the run. The output directory must be new. `baseline.json` adds an Observation v1 envelope and separate per-sample launch-to-visible and event round-trip timings; `bridge-lifecycle.json` contains only allowlisted static events, timestamps, and process IDs.
-
-The `--build-mode` value is declared app-artifact provenance; it is not inferred from the binary. The XCTest harness itself is built in Debug mode and that is recorded separately. RSS is split into app, attributed WebKit, and unknown-process fields. Attributed WebKit and unknown-process RSS remain `not_run` unless reliable attribution is available; no RSS components are summed. Configured state behavior is reported from the visible response label and does not establish state preservation.
-
-To repeat with the same app ID and installation, use `--keep-installed` on the first run. This is an explicit choice to leave the selected app installed. A subsequent run may pass `--reuse-from /path/to/previous/baseline.json`; reuse is rejected unless the receipt, source and Simulator-installed `.app` tree hashes, app ID, Simulator ID, source revision, declared build mode, and measurement-contract hash all match. Without that receipt, an existing app is always left untouched and the run is blocked.
-
-Android uses the same required measurement labels and Observation v1 result shape. Its package/activity preflight, exact ADB target selection, primary process RSS scope, and run-owned install cleanup are described in the [Android guide](docs/android-baseline.md).
+The baseline tasks, simulator harness, and measurement scripts live in the
+separate local sibling project `../desktop_measurements`. They are not part of
+`desktop_setup`. Run those tools from that project; native build, installation,
+log collection and deployment stay available here.
 
 ### 6. SQLite Migrations (optional)
 
