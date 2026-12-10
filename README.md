@@ -199,13 +199,15 @@ cd native/android
 ./app/run_mix
 ```
 
-To fetch pinned native runtime files instead of copying them by hand, see
-[runtime downloads during developer setup](docs/setup-assets.md).
+The Hex build does not bundle native runtime binaries. Use the
+[verified runtime catalog](docs/setup-assets.md) for platform setup. A local
+catalog and its assets can be tested without publishing.
 
 ### Native plugins (iOS and Android)
 
 Install the optional system photo picker with `mix mobile.plugin install photo_picker`.
 See [native plugins](docs/mobile-plugins.md) for installation and Elixir usage.
+
 
 ### Startup runtime tuning (iOS and Android)
 

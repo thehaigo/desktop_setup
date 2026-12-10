@@ -2,9 +2,16 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
   @moduledoc "Installer Mix task for elixir-mobile: `mix mobile.setup.ios`"
   use Mix.Task
 
-  alias MobileSetup.{IosScaffold, SetupAssets}
+  alias MobileSetup.{
+    IosScaffold,
+    IosSplitRuntime,
+    RuntimeDistribution,
+    SetupAssets,
+    TursoScaffold
+  }
 
   @requirements ["app.config"]
+  @legacy_runtime_files ~w(liberlang.xcframework SHA256SUMS)
 
   @shortdoc "Setup elixir-mobile for iOS."
   def run(args) do
@@ -14,7 +21,9 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
           host_project_config: :string,
           task_settings: :string,
           scaffold_only: :boolean,
-          assets_manifest: :string
+          assets_manifest: :string,
+          runtime_catalog: :string,
+          runtime_source: :string
         ]
       )
 
@@ -23,46 +32,66 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
     end
 
     scaffold_only = parsed_args[:scaffold_only] == true
+    manifest = parsed_args[:assets_manifest]
+    runtime_options = Keyword.take(parsed_args, [:runtime_catalog, :runtime_source])
+
+    if scaffold_only && runtime_options != [] do
+      Mix.raise(
+        "--scaffold-only is offline; pass runtime catalog/source options when generating Xcode."
+      )
+    end
+
     Owl.IO.puts([Owl.Data.tag("* generating ", :green), "iOS project files"])
     host_project_config = MobileSetup.Util.get_host_project_config(parsed_args)
     native_project_path = Path.join(host_project_config.native_path, "ios")
-    manifest = parsed_args[:assets_manifest]
 
-    if manifest && MobileSetup.TursoScaffold.turso_profile?(host_project_config.current_path) do
+    distribution? =
+      RuntimeDistribution.configured?(host_project_config.current_path, runtime_options)
+
+    if manifest && distribution? do
+      Mix.raise("Do not combine --assets-manifest with a configured runtime catalog/source.")
+    end
+
+    if manifest && TursoScaffold.turso_profile?(host_project_config.current_path) do
       Mix.raise("Use the verified Turso runtime staging workflow instead of --assets-manifest.")
     end
 
-    assets = SetupAssets.prepare!(host_project_config.current_path, manifest, :ios)
+    assets = legacy_assets!(host_project_config.current_path, manifest, scaffold_only)
 
-    if assets != [] and File.exists?(native_project_path) do
+    new_scaffold? = not File.exists?(native_project_path)
+
+    if assets != [] and not new_scaffold? do
       SetupAssets.materialize!(native_project_path, assets)
     end
 
+    if new_scaffold? do
+      make_native_project_dir(host_project_config)
+      copy_xcodegen_files(host_project_config, assets, distribution?)
+      prepare_source_files(host_project_config)
+      rename_sources_directory(host_project_config)
+      IosScaffold.write_marker!(native_project_path)
+
+      if scaffold_only do
+        IO.puts(
+          "iOS scaffold created without installing tools or downloading runtimes or Carthage dependencies."
+        )
+      end
+    end
+
     cond do
-      not File.exists?(native_project_path) ->
-        if not scaffold_only, do: desktop_install_config() |> prompt_task_settings()
-        make_native_project_dir(host_project_config)
-        copy_xcodegen_files(host_project_config, assets)
-        prepare_source_files(host_project_config)
-        rename_sources_directory(host_project_config)
-
-        if scaffold_only do
-          IosScaffold.write_marker!(native_project_path)
-
-          IO.puts(
-            "iOS scaffold created without installing tools or fetching Carthage dependencies."
-          )
-        else
-          run_xcodegen(host_project_config, %{})
-          ensure_xcode_project!(native_project_path)
-          remove_xcodegen_files(native_project_path)
-        end
-
-      scaffold_only ->
+      scaffold_only and not new_scaffold? ->
         IO.puts("Existing native/ios scaffold left in place in scaffold-only mode.")
 
+      scaffold_only ->
+        :ok
+
       IosScaffold.marker?(native_project_path) ->
-        resume_owned_scaffold!(host_project_config, native_project_path)
+        resume_owned_scaffold!(
+          host_project_config,
+          native_project_path,
+          runtime_options,
+          manifest
+        )
 
       true ->
         IO.puts(
@@ -73,18 +102,39 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
     :ok
   end
 
-  defp resume_owned_scaffold!(host_project_config, native_project_path) do
-    project_generated? = xcode_project_generated?(native_project_path)
+  defp legacy_assets!(_project_root, nil, _scaffold_only), do: []
+
+  defp legacy_assets!(project_root, manifest, true) do
+    case SetupAssets.prepare(project_root, manifest, :ios, fn _, _, _ ->
+           {:error, :scaffold_only_requires_cached_assets}
+         end) do
+      {:ok, assets} -> assets
+      {:error, reason} -> Mix.raise("Setup asset preparation failed: #{inspect(reason)}")
+    end
+  end
+
+  defp legacy_assets!(project_root, manifest, false),
+    do: SetupAssets.prepare!(project_root, manifest, :ios)
+
+  defp resume_owned_scaffold!(host_project_config, native_project_path, runtime_options, manifest) do
+    project_generated? = IosScaffold.xcode_project_generated?(native_project_path)
 
     case IosScaffold.validate(native_project_path, allow_missing: project_generated?) do
       :ok ->
-        if project_generated? do
-          IosScaffold.finalize_generated_project!(native_project_path)
-        else
+        unless project_generated? do
+          prepare_runtime!(
+            host_project_config.current_path,
+            native_project_path,
+            runtime_options,
+            manifest
+          )
+
+          validate_selected_runtime!(host_project_config.current_path, native_project_path)
           desktop_install_config() |> prompt_task_settings()
-          run_xcodegen(host_project_config, %{})
-          IosScaffold.finalize_generated_project!(native_project_path)
+          run_xcodegen(host_project_config)
         end
+
+        IosScaffold.finalize_generated_project!(native_project_path)
 
       {:error, issue} ->
         Mix.raise(
@@ -93,18 +143,47 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
     end
   end
 
-  defp xcode_project_generated?(native_project_path) do
-    IosScaffold.xcode_project_generated?(native_project_path)
+  defp prepare_runtime!(project_root, native_project_path, runtime_options, manifest) do
+    manual_split? =
+      IosSplitRuntime.selected_in_scaffold?(native_project_path) &&
+        not RuntimeDistribution.configured?(project_root, runtime_options)
+
+    if manifest || manual_split? do
+      :ok
+    else
+      case RuntimeDistribution.prepare(:ios, project_root, native_project_path, runtime_options) do
+        :ok ->
+          :ok
+
+        :not_configured ->
+          unless TursoScaffold.turso_profile?(project_root) ||
+                   (bundled_legacy_runtime?() && legacy_runtime?(native_project_path)) do
+            Mix.raise(
+              "No iOS runtime is configured. Pass --runtime-catalog PATH (and optionally --runtime-source DIR for offline assets)."
+            )
+          end
+
+        {:error, reason} ->
+          Mix.raise("Could not prepare the verified iOS runtime: #{inspect(reason)}")
+      end
+    end
   end
 
-  defp ensure_xcode_project!(native_project_path) do
-    unless xcode_project_generated?(native_project_path) do
-      Mix.raise(
-        "XcodeGen returned success but no .xcodeproj was created; scaffold specifications were retained."
-      )
-    end
+  defp bundled_legacy_runtime? do
+    :mobile_setup
+    |> :code.priv_dir()
+    |> Path.join("xcodegen")
+    |> legacy_runtime?()
+  end
 
-    :ok
+  defp legacy_runtime?(root) do
+    with {:ok, %{type: :directory}} <- File.lstat(Path.join(root, "liberlang.xcframework")),
+         {:ok, %{type: :regular}} <-
+           File.lstat(Path.join(root, "liberlang.xcframework/Info.plist")) do
+      true
+    else
+      _ -> false
+    end
   end
 
   defp prompt_task_settings(%{client_name: client_name, prompts: [_ | _] = prompts} = task) do
@@ -226,26 +305,28 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
   defp make_native_project_dir(%{native_path: native_path}) do
     native_path
     |> Path.join("ios")
-    |> File.mkdir_p()
+    |> File.mkdir_p!()
   end
 
-  defp copy_xcodegen_files(%{native_path: native_path, current_path: current_path}, assets) do
+  defp copy_xcodegen_files(
+         %{native_path: native_path, current_path: current_path},
+         assets,
+         distribution?
+       ) do
     priv_dir = :code.priv_dir(:mobile_setup)
     native_project_dir = Path.join(native_path, "ios")
     xcodegen_path = Path.join(priv_dir, "xcodegen")
 
-    SetupAssets.copy_template!(xcodegen_path, native_project_dir, assets)
+    omissions =
+      if distribution? || TursoScaffold.turso_profile?(current_path) do
+        Enum.map(@legacy_runtime_files, &%{path: &1})
+      else
+        []
+      end
+
+    SetupAssets.copy_template!(xcodegen_path, native_project_dir, assets ++ omissions)
     SetupAssets.materialize!(native_project_dir, assets)
     MobileSetup.RuntimeConfig.copy_ios_files!(native_project_dir)
-
-    if MobileSetup.TursoScaffold.turso_profile?(current_path) do
-      File.rm_rf!(Path.join(native_project_dir, "liberlang.xcframework"))
-      File.rm_rf!(Path.join(native_project_dir, "SHA256SUMS"))
-
-      IO.puts(
-        "Turso profile detected; the default Erlang runtime was omitted. Add a TursoEx-enabled iOS runtime before generating the Xcode project."
-      )
-    end
   end
 
   defp prepare_source_files(
@@ -296,31 +377,29 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
     File.rename(sources_path, new_sources_path)
   end
 
-  defp run_xcodegen(
-         %{app_namespace: app_namespace, native_path: native_path},
-         _
-       ) do
-    native_project_path = Path.join(native_path, "ios")
-    project_root = Path.dirname(native_path)
-
+  defp validate_selected_runtime!(project_root, native_project_path) do
     cond do
-      MobileSetup.IosSplitRuntime.selected_in_scaffold?(native_project_path) ->
-        case MobileSetup.IosSplitRuntime.validate_scaffold(native_project_path) do
-          :ok -> :ok
-          {:error, reason} -> Mix.raise("Invalid staged iOS split runtime: #{inspect(reason)}")
-        end
-
-      MobileSetup.TursoScaffold.turso_profile?(project_root) ->
-        case MobileSetup.TursoScaffold.validate_ios_runtime(native_project_path) do
+      TursoScaffold.turso_profile?(project_root) ->
+        case TursoScaffold.validate_ios_runtime(native_project_path) do
           :ok -> :ok
           {:error, reason} -> Mix.raise(reason)
+        end
+
+      IosSplitRuntime.selected_in_scaffold?(native_project_path) ->
+        case IosSplitRuntime.validate_scaffold(native_project_path) do
+          :ok -> :ok
+          {:error, reason} -> Mix.raise("Invalid staged iOS split runtime: #{inspect(reason)}")
         end
 
       true ->
         :ok
     end
+  end
 
+  defp run_xcodegen(%{app_namespace: app_namespace, native_path: native_path}) do
+    native_project_path = Path.join(native_path, "ios")
     targets = []
+
     desktop_ios = "iOS"
     desktop_macos = if "macOS" in targets, do: "macOS", else: ""
     desktop_tvos = if "tvOS (Experimental)" in targets, do: "tvOS", else: ""
@@ -374,11 +453,6 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
       {output, status} ->
         raise "#{command} failed with exit status #{status}: #{output}"
     end
-  end
-
-  defp remove_xcodegen_files(client_path) do
-    ["base_spec.yml", "project_watchos.yml", "project.yml", "skip_spec.yml"]
-    |> Enum.each(&File.rm!(Path.join(client_path, &1)))
   end
 
   defp status_message(label, message) do

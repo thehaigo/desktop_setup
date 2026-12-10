@@ -2,7 +2,7 @@ defmodule Mix.Tasks.Mobile.Setup.Android do
   @moduledoc "Installer Mix task for elixir-mobile: `mix mobile.setup.android`"
   use Mix.Task
 
-  alias MobileSetup.SetupAssets
+  alias MobileSetup.{AndroidRuntimeHandoff, RuntimeDistribution, SetupAssets}
 
   @requirements ["app.config"]
 
@@ -10,43 +10,77 @@ defmodule Mix.Tasks.Mobile.Setup.Android do
   def run(args) do
     {parsed_args, positional, invalid} =
       OptionParser.parse(args,
-        strict: [host_project_config: :string, task_settings: :string, assets_manifest: :string]
+        strict: [
+          host_project_config: :string,
+          task_settings: :string,
+          assets_manifest: :string,
+          scaffold_only: :boolean,
+          runtime_catalog: :string,
+          runtime_source: :string
+        ]
       )
 
     if positional != [] or invalid != [] do
       Mix.raise("Unsupported mobile.setup.android arguments.")
     end
 
-    host_project_config = MobileSetup.Util.get_host_project_config(parsed_args)
-    native_project_path = Path.join(host_project_config.native_path, "android")
-    manifest = parsed_args[:assets_manifest]
+    config = MobileSetup.Util.get_host_project_config(parsed_args)
+    root = config.current_path
+    native = Path.join(config.native_path, "android")
+    legacy_manifest = parsed_args[:assets_manifest]
+    runtime_opts = Keyword.take(parsed_args, [:runtime_catalog, :runtime_source])
+    catalog? = RuntimeDistribution.configured?(root, runtime_opts)
 
-    case MobileSetup.AndroidNifAssets.read_profile(host_project_config.current_path) do
-      {:ok, nif_profile} ->
-        Owl.IO.puts([Owl.Data.tag("* generating ", :green), "Android project files"])
+    if legacy_manifest && catalog? do
+      Mix.raise("Use either --runtime-catalog or --assets-manifest, not both.")
+    end
 
-        if manifest && nif_profile == :turso_ex do
-          Mix.raise(
-            "Use the verified Turso runtime staging workflow instead of --assets-manifest."
-          )
+    if legacy_manifest && parsed_args[:scaffold_only] do
+      Mix.raise(
+        "--scaffold-only does not fetch legacy assets; run setup again with --assets-manifest."
+      )
+    end
+
+    with {:ok, profile} <- MobileSetup.AndroidNifAssets.read_profile(root) do
+      if legacy_manifest && profile == :turso_ex do
+        Mix.raise("Use the verified Turso runtime staging workflow instead of --assets-manifest.")
+      end
+
+      Owl.IO.puts([Owl.Data.tag("* generating ", :green), "Android project files"])
+      template = Path.join(:code.priv_dir(:mobile_setup), "android_sample")
+      bundled? = File.regular?(Path.join(template, "erlang-libs/arm64-v8a/liberlang.a"))
+      assets = SetupAssets.prepare!(root, legacy_manifest, :android)
+
+      if File.exists?(native) do
+        SetupAssets.materialize!(native, assets)
+        IO.puts("Android project already created, skipping scaffold generation.")
+      else
+        make_native_project_dir(config)
+        copy_android_files(template, native, profile, assets, bundled? and not catalog?)
+        prepare_source_files(config)
+        rename_sources_directory(config)
+      end
+
+      unless parsed_args[:scaffold_only] || legacy_manifest do
+        case RuntimeDistribution.prepare(:android, root, native, runtime_opts) do
+          :ok ->
+            :ok
+
+          :not_configured ->
+            unless bundled? or match?({:ok, _}, AndroidRuntimeHandoff.preflight(root)) do
+              Mix.raise(
+                "No verified Android runtime is staged. Run mix mobile.setup.android --runtime-catalog PATH."
+              )
+            end
+
+          {:error, reason} ->
+            Mix.raise("Android runtime preparation failed: #{inspect(reason)}")
         end
+      end
 
-        assets = SetupAssets.prepare!(host_project_config.current_path, manifest, :android)
-
-        if !File.exists?(native_project_path) do
-          make_native_project_dir(host_project_config)
-          copy_android_files(host_project_config, nif_profile, assets)
-          prepare_source_files(host_project_config)
-          rename_sources_directory(host_project_config)
-        else
-          SetupAssets.materialize!(native_project_path, assets)
-          IO.puts("Android Project already created, skipping scaffold generation.")
-        end
-
-        :ok
-
-      {:error, message} ->
-        Mix.raise(message)
+      :ok
+    else
+      {:error, message} -> Mix.raise(message)
     end
   end
 
@@ -56,18 +90,29 @@ defmodule Mix.Tasks.Mobile.Setup.Android do
     |> File.mkdir_p()
   end
 
-  defp copy_android_files(%{native_path: native_path}, nif_profile, assets) do
-    priv_dir = :code.priv_dir(:mobile_setup)
-    native_project_dir = Path.join(native_path, "android")
-    android_sample_path = Path.join(priv_dir, "android_sample")
+  defp copy_android_files(template, native, profile, assets, use_legacy?) do
+    generated = ~w(.gradle build app/build app/.cxx app/src/main/assets/app.zip)
 
-    SetupAssets.copy_template!(android_sample_path, native_project_dir, assets)
-    SetupAssets.materialize!(native_project_dir, assets)
-    MobileSetup.RuntimeConfig.copy_android_files!(native_project_dir)
+    excluded =
+      if use_legacy? do
+        generated
+      else
+        generated ++
+          ["erlang-libs"] ++
+          for abi <- ~w(arm64-v8a armeabi-v7a x86_64), kind <- ~w(runtime nif-exqlite) do
+            "app/src/main/assets/#{abi}-#{kind}.zip"
+          end
+      end
 
-    case MobileSetup.AndroidNifAssets.apply_profile(nif_profile, native_project_dir) do
-      :ok -> :ok
-      {:error, message} -> Mix.raise(message)
+    SetupAssets.copy_template!(template, native, assets ++ Enum.map(excluded, &%{path: &1}))
+    SetupAssets.materialize!(native, assets)
+    MobileSetup.RuntimeConfig.copy_android_files!(native)
+
+    if use_legacy? do
+      case MobileSetup.AndroidNifAssets.apply_profile(profile, native) do
+        :ok -> :ok
+        {:error, message} -> Mix.raise(message)
+      end
     end
   end
 

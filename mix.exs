@@ -40,6 +40,21 @@ defmodule MobileSetup.MixProject do
   defp package do
     %{
       maintainers: ["thehaigo"],
+      files: [
+        "lib",
+        "priv",
+        ".formatter.exs",
+        "mix.exs",
+        "README.md",
+        "docs/setup-assets.md",
+        "docs/ios-split-runtime.md",
+        "docs/mobile-plugins.md"
+      ],
+      exclude_patterns: [
+        ~r{^priv/xcodegen/(?:liberlang[^/]*\.xcframework|Carthage)(?:/|$)},
+        ~r{^priv/android_sample/(?:erlang-libs|\.gradle|build|app/build|app/\.cxx|app/src/main/jniLibs)(?:/|$)},
+        ~r{^priv/android_sample/app/src/main/assets/.*\.zip$}
+      ],
       licenses: ["MIT"],
       links: %{
         "GitHub" => @source_url

@@ -1,4 +1,63 @@
-# Optional runtime downloads during developer setup
+# Runtime distribution during developer setup
+
+The Hex package contains Mix tasks and native project templates, not OTP or
+database binaries. `mix mobile.new` only generates the two native scaffolds.
+Prepare the runtime before opening Xcode or syncing Gradle:
+
+```sh
+mix mobile.setup.ios --runtime-catalog /path/to/.mobile-runtime-catalog.json
+mix mobile.setup.android --runtime-catalog /path/to/.mobile-runtime-catalog.json
+```
+
+A checked-in `.mobile-runtime-catalog.json` in the app root makes the flag
+optional. You can also set `MOBILE_RUNTIME_CATALOG` to an explicit local path.
+For a local bundle or offline CI, add `--runtime-source /path/to/runtime-assets`
+to read the content-addressed files from that directory instead of HTTPS.
+Without this flag, previously cached files still work offline if their size
+and checksum match. Setup does not download executable code on the phone.
+
+The generated app's database profile (`none`, `sqlite`, or `turso`) selects
+the appropriate runtime manifest for the target OS. For existing apps
+without a profile marker, setup examines the release's configured repos.
+To change a generated app's choice, update the adapter/dependencies and
+the profile marker together. The release package must contain the selected
+profile. Setup fails on missing assets, different OTP/Elixir versions, or
+checksum mismatches; it does not silently fall back when a catalog is supplied.
+A catalog does not rewrite an existing generated iOS Xcode project; follow the
+[existing-project switch procedure](ios-split-runtime.md) for that case.
+
+- `none` uses OTP/OpenSSL but no database NIF.
+- `sqlite` adds Exqlite. On iOS it statically links a separate framework and
+  the matching NIF registry. On Android the DB-free OTP core loads the
+  selected ABI's Exqlite NIF packaged in the APK.
+- `turso` uses its own manifest and compatible native assets, when supplied.
+  An absent profile is an error, not treated as `none`.
+
+## Exporting a release catalog
+
+From the tool checkout, take source manifests from your verified builds:
+
+```sh
+mix mobile.runtime.catalog \
+  --base-url https://example.org/mobile-runtime/28.5.0.9 \
+  --output ./runtime-assets \
+  --ios-none /path/to/ios-none/ios-runtime.manifest \
+  --ios-sqlite /path/to/ios-sqlite/ios-runtime.manifest \
+  --android-none /path/to/android-runtime-none.manifest \
+  --android-sqlite /path/to/android-runtime.manifest
+```
+
+The command does **not** upload. It exports one file per distinct SHA-256
+under a `sha256-<digest>` filename and creates the JSON catalog. Only publish
+those verified files at the listed HTTPS base URL, or use the directory
+locally with `--runtime-source`. The exporter refuses different core bytes
+for `none` and `sqlite` on the same platform. For Android use the split
+producer's dynamic Exqlite output, not an old statically linked runtime.
+The normal platform validators also enforce the profile and ABI when staging.
+Do not ship your application's database files or generated `app.zip` in these
+artifacts. No production catalog URL is bundled until its assets are published.
+
+## Legacy source-checkout asset override
 
 Use a project-owned JSON manifest to fetch large, prebuilt **native runtimes** on
 the development machine. Do not put the app's compiled Elixir release
@@ -16,9 +75,9 @@ mix mobile.setup.android --assets-manifest desktop-assets.json
 ```
 
 Each command selects only entries for its platform; a requested platform with
-no entries is an error. Without `--assets-manifest`, scaffolding does not use
-the downloader. iOS `--scaffold-only` with a manifest can still fetch those
-assets, but does not install tools or fetch Carthage dependencies. An existing
+no entries is an error. This is a legacy alternative to the runtime catalog, not an upgrade path for
+a catalog-managed native project. iOS `--scaffold-only` only uses verified
+cached legacy assets and does not install tools or fetch Carthage dependencies. An existing
 project can use the same options to fill missing assets without regenerating
 the native scaffold; an existing mobile_setup-owned iOS scaffold may still
 resume Xcode generation when `--scaffold-only` is not given.
@@ -69,7 +128,6 @@ values for the actual asset):
   (`mobile.runtime.stage` on Android and the staged XCFramework on iOS);
   the optional downloader does not replace that profile validation.
 
-The repository still contains the legacy bundled runtimes. A maintainer must
-publish the matching files to an approved HTTPS location, pin their hashes,
-and prove that a new checkout can set up and build before removing the old
-copies. Existing apps (including Nanatech) are not migrated automatically.
+Legacy runtimes remain available in the source checkout for existing workflows.
+They are excluded from Hex. Existing apps (including Nanatech) are not migrated
+automatically.

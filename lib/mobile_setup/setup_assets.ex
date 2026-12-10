@@ -54,6 +54,55 @@ defmodule MobileSetup.SetupAssets do
     end
   end
 
+  @doc false
+  def fetch_pinned(project_root, base_url, %{sha256: digest, size: size} = pin, source)
+      when is_binary(digest) and is_integer(size) and size in 1..@file_limit do
+    cache = "_build/mobile_setup/setup-assets"
+    name = "sha256-" <> digest
+
+    with true <- Regex.match?(~r/\A[0-9a-f]{64}\z/, digest),
+         true <- is_binary(base_url) and https_url?(base_url),
+         :ok <- ensure_directory(project_root, cache) do
+      path = Path.join([project_root, cache, digest])
+      url = String.trim_trailing(base_url, "/") <> "/" <> name
+      asset = Map.put(pin, :url, url)
+
+      fetch =
+        if source do
+          fn _, temporary, _ ->
+            input = Path.join(source, name)
+
+            with :ok <- check_directory(source, "."),
+                 :ok <- verified(input, asset) do
+              File.cp(input, temporary)
+            end
+          end
+        else
+          &download/3
+        end
+
+      with :ok <- fetch_cached(asset, path, fetch), do: {:ok, path}
+    else
+      false -> {:error, :invalid_asset_pin_or_url}
+      error -> error
+    end
+  end
+
+  def fetch_pinned(_, _, _, _), do: {:error, :invalid_asset_pin_or_url}
+
+  @doc false
+  def with_input_directory(project_root, callback) do
+    cache = "_build/mobile_setup/setup-assets"
+
+    with :ok <- ensure_directory(project_root, cache) do
+      with_temp(Path.join(project_root, cache), fn payload -> callback.(Path.dirname(payload)) end)
+    end
+  end
+
+  @doc false
+  def valid_https_url?(url) when is_binary(url) and byte_size(url) <= 1800, do: https_url?(url)
+  def valid_https_url?(_), do: false
+
   def copy_template!(source, destination, []) do
     File.cp_r!(source, destination)
   end

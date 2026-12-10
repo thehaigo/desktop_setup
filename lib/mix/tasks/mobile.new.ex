@@ -106,6 +106,12 @@ defmodule Mix.Tasks.Mobile.New do
         )
     end
 
+    if plan.os in [:android, :both] do
+      Mix.shell().info(
+        "Stage the verified Android runtime before Gradle with mix mobile.setup.android --runtime-catalog PATH."
+      )
+    end
+
     if plan.os in [:ios, :both] do
       Mix.shell().info(
         "iOS Xcode project generation is deferred; after mix deps.get and installing XcodeGen and Carthage, run mix mobile.setup.ios."
@@ -312,12 +318,12 @@ defmodule Mix.Tasks.Mobile.New do
 
   defp setup_native_projects(os) when os in [:ios, :both] do
     Mix.Tasks.Mobile.Setup.Ios.run(["--scaffold-only"])
-    if os == :both, do: Mix.Tasks.Mobile.Setup.Android.run([])
+    if os == :both, do: Mix.Tasks.Mobile.Setup.Android.run(["--scaffold-only"])
     :ok
   end
 
   defp setup_native_projects(:android) do
-    Mix.Tasks.Mobile.Setup.Android.run([])
+    Mix.Tasks.Mobile.Setup.Android.run(["--scaffold-only"])
     :ok
   end
 
