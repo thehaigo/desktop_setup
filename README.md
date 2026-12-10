@@ -205,9 +205,14 @@ cd native/ios
 
 ```bash
 mix mobile.setup.android
+mix mobile.open.android
 ```
 
-Open `native/android` in Android Studio and build. If you encounter build errors:
+On macOS, `mix mobile.open.android` opens `native/android` in Android Studio.
+It does not build the app or start an emulator. On other hosts, open
+`native/android` in Android Studio manually.
+
+Build and run from Android Studio. If you encounter build errors:
 
 ```bash
 cd native/android
