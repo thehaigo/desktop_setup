@@ -1,7 +1,6 @@
 package com.example.template_app
 
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -20,34 +19,38 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
+import androidx.activity.ComponentActivity
 import androidx.core.content.FileProvider
 import org.json.JSONArray
+import org.json.JSONException
+import java.net.InetAddress
 import java.net.ServerSocket
 import kotlin.concurrent.thread
 import java.io.*
 import java.util.*
-import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.Executors
 import androidx.core.net.toUri
 
 
 class Bridge(
-    private val activity: Activity,
+    private val activity: ComponentActivity,
     private var webview : WebView,
     private val launchPicker: (Intent) -> Unit
 ) {
     private val applicationContext = activity.applicationContext
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
-    private val server = ServerSocket(0)
+    private val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
     @Volatile private var lastURL = String()
     private val recovery = LiveViewRecovery(activity)
     private val assets = applicationContext.assets.list("") ?: emptyArray()
-    private val writerLock = ReentrantLock()
+    private val pluginResultWriter = Executors.newSingleThreadExecutor()
 
 
     init {
         Os.setenv("ELIXIR_DESKTOP_OS", "android", false)
         Os.setenv("BRIDGE_PORT", server.localPort.toString(), false)
+        Os.setenv("MOBILE_PLUGIN_TOKEN", MobilePluginSession.token, true)
         // not really the home directory, but persistent between app upgrades
         Os.setenv("HOME", applicationContext.filesDir.absolutePath, false)
 
@@ -60,13 +63,16 @@ class Bridge(
                     socket.tcpNoDelay = true
                     Log.d("Bridge", "Client connected: ${socket.inetAddress.hostAddress}")
                     thread {
-                        val reader = DataInputStream(BufferedInputStream((socket.getInputStream())))
-                        val writer = DataOutputStream(socket.getOutputStream())
                         try {
-                            handle(reader, writer)
-                        } catch(e : EOFException) {
-                            Log.d("Bridge", "Client disconnected: ${socket.inetAddress.hostAddress}")
-                            socket.close()
+                            socket.use {
+                                val reader = DataInputStream(BufferedInputStream(it.getInputStream()))
+                                val writer = DataOutputStream(it.getOutputStream())
+                                handle(reader, writer)
+                            }
+                        } catch (_: IOException) {
+                            Log.d("Bridge", "Client disconnected")
+                        } catch (_: JSONException) {
+                            Log.d("Bridge", "Invalid client frame")
                         }
                     }
                 }
@@ -342,15 +348,35 @@ class Bridge(
     }
 
     private fun handle(reader : DataInputStream, writer : DataOutputStream) {
-        val ref = ByteArray(8)
+        val plugins = MobilePluginConnection(
+            activity,
+            { ref, json -> writeFrame(writer, ref, json.toByteArray(Charsets.UTF_8)) },
+            pluginResultWriter
+        )
+        try {
+            handleFrames(reader, writer, plugins)
+        } finally {
+            plugins.close()
+        }
+    }
 
+    private fun handleFrames(
+        reader: DataInputStream,
+        writer: DataOutputStream,
+        plugins: MobilePluginConnection
+    ) {
         while (true) {
             val length = reader.readInt()
-            reader.readFully(ref)
-            val data = ByteArray(length - ref.size)
+            if (length !in Long.SIZE_BYTES..MAX_BRIDGE_FRAME_BYTES) return
+            val ref = reader.readLong()
+            val data = ByteArray(length - Long.SIZE_BYTES)
             reader.readFully(data)
 
-            val json = JSONArray(String(data))
+            val json = JSONArray(String(data, Charsets.UTF_8))
+            if (json.opt(0) == ":mobile_plugin") {
+                plugins.handle(ref, json)
+                continue
+            }
             val method = json.getString(1)
             val args = json.getJSONArray(2)
 
@@ -369,8 +395,7 @@ class Bridge(
                 }
             }
 
-            var response = ref
-            response += when (method) {
+            val response = when (method) {
                 ":getOsDescription" -> {
                     val info = "Android ${Build.DEVICE} ${Build.BRAND} ${Build.VERSION.BASE_OS} ${
                         Build.SUPPORTED_ABIS.joinToString(",")
@@ -387,13 +412,15 @@ class Bridge(
                     "use_mock".toByteArray()
                 }
             }
-            writerLock.lock()
-            try {
-                writer.writeInt(response.size)
-                writer.write(response)
-            } finally {
-                writerLock.unlock()
-            }
+            writeFrame(writer, ref, response)
+        }
+    }
+
+    private fun writeFrame(writer: DataOutputStream, ref: Long, payload: ByteArray) {
+        synchronized(writer) {
+            writer.writeInt(Long.SIZE_BYTES + payload.size)
+            writer.writeLong(ref)
+            writer.write(payload)
         }
     }
 
@@ -407,6 +434,7 @@ class Bridge(
         recovery.dispose(webview, lastURL)
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
+        pluginResultWriter.shutdownNow()
         try {
             server.close()
         } catch (e: Exception) {
@@ -462,6 +490,7 @@ class Bridge(
     private external fun startErlang(releaseDir: String, logdir: String, runtimeConfig: String): String
 
     companion object {
+        private const val MAX_BRIDGE_FRAME_BYTES = 8 * 1024 * 1024
         // Used to load the 'app' library on application startup.
         init {
             System.loadLibrary("app")

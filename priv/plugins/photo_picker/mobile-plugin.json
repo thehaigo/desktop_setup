@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "name": "photo_picker",
+  "version": "0.1.0",
+  "actions": ["pick"],
+  "ios": {
+    "entry": "PhotoPickerPlugin",
+    "sources": ["PhotoPickerPlugin.swift"]
+  },
+  "android": {
+    "entry": "PhotoPickerPlugin",
+    "sources": ["PhotoPickerPlugin.kt"]
+  }
+}

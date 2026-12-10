@@ -10,7 +10,11 @@ targets:
     supportedDestinations:
       - ${DESKTOP_IOS}
     sources:
-      - ${DESKTOP_APP_NAME}
+      - path: ${DESKTOP_APP_NAME}
+        excludes:
+          - MobilePlugins/**
+      - path: ${DESKTOP_APP_NAME}/MobilePlugins
+        type: syncedFolder
       - native-lib.cpp
       - native-lib.hpp
       - desktop_runtime_config.hpp

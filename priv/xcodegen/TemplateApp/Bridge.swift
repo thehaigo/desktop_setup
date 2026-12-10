@@ -46,6 +46,7 @@ class Bridge {
     private var pendingReconnectOnBridgeAccept = false
     private var recoveryGate = BridgeRecoveryGate()
     private var listenerGeneration = UUID()
+    private let mobilePluginToken = MobilePluginWire.makeSessionToken()
     private var isReconnectAttemptInProgress = false
     private var isForceReconnectInProgress = false
     private var backgroundEnteredAt: Date?
@@ -206,7 +207,9 @@ class Bridge {
             return
         }
         do {
-            let l = try NWListener(using: .tcp, on: Bridge.port())
+            let parameters = NWParameters.tcp
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: Bridge.port())
+            let l = try NWListener(using: parameters)
             let listenerID = UUID()
             listenerGeneration = listenerID
             l.stateUpdateHandler = { [weak self] state in
@@ -931,6 +934,11 @@ class Bridge {
 
             setEnv(name: "ELIXIR_DESKTOP_OS", value: "ios")
             setEnv(name: "BRIDGE_PORT", value: String(portValue))
+            if let mobilePluginToken {
+                setEnv(name: "MOBILE_PLUGIN_TOKEN", value: mobilePluginToken)
+            } else {
+                unsetenv("MOBILE_PLUGIN_TOKEN")
+            }
             setEnv(name: "HOME", value: home.path)
             let bindir = home.appendingPathComponent("bin")
             setEnv(name: "BINDIR", value: bindir.path)
@@ -968,7 +976,14 @@ class Bridge {
             return
         }
 
-        let connection = ServerConnection(nwConnection: nwConnection, bridge: self)
+        let connection = ServerConnection(
+            nwConnection: nwConnection,
+            bridge: self,
+            pluginToken: mobilePluginToken,
+            onLegacyRequest: { [weak self] in
+                self?.didReceiveLegacyRequest(listenerGeneration: candidate)
+            }
+        )
         connectionsQueue.sync {
             self.connectionsByID[connection.id] = connection
         }
@@ -982,11 +997,13 @@ class Bridge {
         var message = withUnsafeBytes(of: size) { Data($0) }
         message.append(payload)
         connection.send(data: message)
-        if pendingReconnectOnBridgeAccept {
-            lifecycleLogger.info("event=bridge_connection_accepted")
-        }
+    }
 
-        if pendingReconnectOnBridgeAccept {
+    private func didReceiveLegacyRequest(listenerGeneration candidate: UUID) {
+        // The wx bridge resends its URL on reconnect. Plugin-only sockets must not
+        // trigger or complete the WebView recovery flow.
+        if listenerGeneration == candidate && pendingReconnectOnBridgeAccept {
+            lifecycleLogger.info("event=bridge_connection_accepted")
             pendingReconnectOnBridgeAccept = false
             let generation = recoveryGate.generation
             DispatchQueue.main.asyncAfter(deadline: .now() + bridgeAcceptReconnectDelay) { [weak self] in
@@ -1031,18 +1048,28 @@ class Bridge {
 }
 
 class ServerConnection {
-    let MTU = 65536
+    private enum Channel {
+        case unclassified, legacy, plugins
+    }
 
+    private static let maximumFrameBytes = 4 * 1024 * 1024
+    private static let maximumPendingPluginRequests = 8
     private static var nextID: Int = 0
     private static let idLock = NSLock()
     let connection: NWConnection
     let id: Int
-    var bridge: Bridge
+    private let bridge: Bridge
+    private let pluginToken: String?
+    private let onLegacyRequest: () -> Void
+    private var channel = Channel.unclassified
+    private var pendingPluginRequests: [String: UUID] = [:]
     private var hasStopped = false
     private let stopLock = NSLock()
 
-    init(nwConnection: NWConnection, bridge: Bridge) {
+    init(nwConnection: NWConnection, bridge: Bridge, pluginToken: String?, onLegacyRequest: @escaping () -> Void) {
         self.bridge = bridge
+        self.pluginToken = pluginToken
+        self.onLegacyRequest = onLegacyRequest
         connection = nwConnection
         ServerConnection.idLock.lock()
         id = ServerConnection.nextID
@@ -1072,78 +1099,144 @@ class ServerConnection {
     }
 
     private func setupReceive() {
-        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { (data, _, isComplete, error) in
-            if isComplete {
-                self.connectionDidEnd()
-                return
-            }
-
-            if let error = error {
+        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { (header, _, isComplete, error) in
+            if let error {
                 self.connectionDidFail(error: error)
                 return
             }
-
-            guard let data = data else {
+            guard !isComplete, let header, header.count == 4 else {
                 self.connectionDidEnd()
                 return
             }
-            let length: Int = Int(CFSwapInt32(data.uint32))
-            self.connection.receive(minimumIncompleteLength: length, maximumLength: length) { (datain, _, isComplete, error) in
-                if isComplete {
-                    self.connectionDidEnd()
-                    return
-                }
+            let length = header.reduce(0) { ($0 << 8) | Int($1) }
+            let limit = self.channel == .plugins ? MobilePluginWire.maximumFrameBytes : Self.maximumFrameBytes
+            guard (9...limit).contains(length) else {
+                self.connectionDidEnd()
+                return
+            }
 
-                if let error = error {
+            self.connection.receive(minimumIncompleteLength: length, maximumLength: length) { (body, _, isComplete, error) in
+                if let error {
                     self.connectionDidFail(error: error)
                     return
                 }
-
-                guard let datain = datain, datain.count >= 8 else {
-                    print("Bridge: received incomplete data")
-                    self.setupReceive()
+                guard !isComplete, let body, body.count == length else {
+                    self.connectionDidEnd()
                     return
                 }
-
-                let ref = datain.prefix(8)
-                let data = datain.dropFirst(8)
-
-                guard let json = try? JSONSerialization.jsonObject(with: data, options: []),
-                      let array = json as? [Any],
-                      let method = array[1] as? String,
-                      let args = array[2] as? [Any] else {
-                    print("Bridge: failed to parse message")
-                    self.setupReceive()
-                    return
-                }
-
-                if method == ":loadURL" {
-                    if let urlStr = args[safe: 1] as? String {
-                        self.bridge.setURL(url: urlStr)
-                    }
-                }
-                if method == ":launchDefaultBrowser" {
-                    if let urlStr = args[0] as? String {
-                        self.bridge.launchDefaultBrowser(urlString: urlStr)
-                    }
-                }
-
-                var response = ref
-                if method == ":getOsDescription" {
-                    response.append(self.dataToList(string: "iOS \(UIDevice().model)"))
-                } else if method == ":getCanonicalName" {
-                    response.append(self.dataToList(string: self.bridge.currentLocaleIdentifier()))
-                } else {
-                    response.append("use_mock".data(using: .utf8)!)
-                }
-
-                let size: UInt32 = CFSwapInt32(UInt32(response.count))
-                var message = withUnsafeBytes(of: size) { Data($0) }
-                message.append(response)
-                self.send(data: message)
-                self.setupReceive()
+                self.handleFrame(body)
+                if self.isActive { self.setupReceive() }
             }
         }
+    }
+
+    private func handleFrame(_ body: Data) {
+        let ref = body.prefix(8)
+        guard let json = try? JSONSerialization.jsonObject(with: body.dropFirst(8)),
+              let message = json as? [Any], message.count == 3,
+              let module = message[0] as? String,
+              let method = message[1] as? String,
+              let arguments = message[2] as? [Any] else {
+            connectionDidEnd()
+            return
+        }
+
+        if module == ":mobile_plugin" {
+            guard channel != .legacy else {
+                acknowledgePlugin(ref: ref, "unauthorized")
+                return
+            }
+            channel = .plugins
+            handlePlugin(ref: ref, method: method, arguments: arguments, frameBytes: body.count)
+            return
+        }
+
+        guard channel != .plugins else {
+            connectionDidEnd()
+            return
+        }
+        if channel == .unclassified {
+            channel = .legacy
+            onLegacyRequest()
+        }
+        if method == ":loadURL", let url = arguments[safe: 1] as? String {
+            bridge.setURL(url: url)
+        }
+        if method == ":launchDefaultBrowser", let url = arguments.first as? String {
+            bridge.launchDefaultBrowser(urlString: url)
+        }
+
+        let response: Data
+        switch method {
+        case ":getOsDescription":
+            response = dataToList(string: "iOS \(UIDevice().model)")
+        case ":getCanonicalName":
+            response = dataToList(string: bridge.currentLocaleIdentifier())
+        default:
+            response = Data("use_mock".utf8)
+        }
+        sendFrame(ref: ref, payload: response)
+    }
+
+    private func handlePlugin(ref: Data, method: String, arguments: [Any], frameBytes: Int) {
+        guard frameBytes <= MobilePluginWire.maximumFrameBytes, method == ":request",
+              arguments.count == 5,
+              let name = arguments[0] as? String, MobilePluginWire.validIdentifier(name),
+              let action = arguments[1] as? String, MobilePluginWire.validIdentifier(action),
+              let requestID = arguments[2] as? String, MobilePluginWire.validIdentifier(requestID),
+              let encoded = arguments[3] as? String, let token = arguments[4] as? String else {
+            acknowledgePlugin(ref: ref, "invalid_request")
+            return
+        }
+        guard MobilePluginWire.isAuthorized(token, expectedToken: pluginToken) else {
+            acknowledgePlugin(ref: ref, "unauthorized")
+            return
+        }
+        guard let entry = MobilePluginRegistry.plugins[name], entry.actions.contains(action) else {
+            acknowledgePlugin(ref: ref, "unsupported")
+            return
+        }
+        guard let input = MobilePluginWire.decodeInput(encoded),
+              pendingPluginRequests[requestID] == nil,
+              pendingPluginRequests.count < Self.maximumPendingPluginRequests else {
+            acknowledgePlugin(ref: ref, "invalid_request")
+            return
+        }
+
+        let generation = UUID()
+        pendingPluginRequests[requestID] = generation
+        acknowledgePlugin(ref: ref, "accepted") { [weak self] in
+            guard self?.isActive == true else { return }
+            entry.plugin.invoke(action, input: input) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self, self.isActive,
+                          self.pendingPluginRequests[requestID] == generation else { return }
+                    self.pendingPluginRequests.removeValue(forKey: requestID)
+                    if let payload = MobilePluginWire.resultEvent(requestID: requestID, result: result) {
+                        self.sendFrame(ref: Data(repeating: 0, count: 8), payload: payload)
+                    }
+                }
+            }
+        }
+    }
+
+    private func acknowledgePlugin(ref: Data, _ status: String, delivered: (() -> Void)? = nil) {
+        // Status strings here are closed constants; no request data is reflected in an acknowledgement.
+        sendFrame(ref: ref, payload: Data(#""\#(status)""#.utf8), delivered: delivered)
+    }
+
+    private func sendFrame(ref: Data, payload: Data, delivered: (() -> Void)? = nil) {
+        let size = UInt32(ref.count + payload.count).bigEndian
+        var message = withUnsafeBytes(of: size) { Data($0) }
+        message.append(ref)
+        message.append(payload)
+        send(data: message, delivered: delivered)
+    }
+
+    private var isActive: Bool {
+        stopLock.lock()
+        defer { stopLock.unlock() }
+        return !hasStopped
     }
 
     func dataToList(string: String) -> Data {
@@ -1154,10 +1247,12 @@ class ServerConnection {
         return "[\(numbers.joined(separator: ","))]".data(using: .utf8)!
     }
 
-    func send(data: Data) {
-        self.connection.send(content: data, completion: .contentProcessed({ error in
-            if let error = error {
+    func send(data: Data, delivered: (() -> Void)? = nil) {
+        connection.send(content: data, completion: .contentProcessed({ error in
+            if let error {
                 self.connectionDidFail(error: error)
+            } else {
+                delivered?()
             }
         }))
     }
@@ -1190,15 +1285,6 @@ class ServerConnection {
         connection.cancel()
         if let callback = callback {
             callback(error)
-        }
-    }
-}
-
-extension Data {
-    var uint32: UInt32 {
-        get {
-            let i32array = self.withUnsafeBytes { $0.load(as: UInt32.self) }
-            return i32array
         }
     }
 }

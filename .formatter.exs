@@ -3,6 +3,7 @@
   inputs: [
     "{mix,.formatter}.exs",
     "{config,lib,test}/**/*.{ex,exs}",
-    "devtools/fixtures/**/*.ex*"
+    "devtools/fixtures/**/*.ex*",
+    "priv/plugin_runtime/*.ex"
   ]
 ]
