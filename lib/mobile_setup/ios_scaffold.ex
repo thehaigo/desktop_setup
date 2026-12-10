@@ -14,10 +14,14 @@ defmodule MobileSetup.IosScaffold do
   end
 
   def xcode_project_generated?(native_project_path) do
+    xcode_projects(native_project_path) != []
+  end
+
+  def xcode_projects(native_project_path) do
     native_project_path
     |> Path.join("*.xcodeproj")
     |> Path.wildcard()
-    |> Enum.any?(fn project_path ->
+    |> Enum.filter(fn project_path ->
       case File.lstat(project_path) do
         {:ok, %{type: :directory}} ->
           case File.lstat(Path.join(project_path, "project.pbxproj")) do

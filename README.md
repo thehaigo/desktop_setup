@@ -190,9 +190,11 @@ This modifies your Phoenix app's config, endpoint, application module, and `mix.
 
 ```bash
 mix mobile.setup.ios
-cd native/ios
-open YourAppName.xcodeproj
+mix mobile.open.ios
 ```
+
+On macOS, this opens Xcode without building or booting a simulator. If there
+are multiple projects, use `mix mobile.open.ios --project YourAppName.xcodeproj`.
 
 Build and run from Xcode. If you encounter build errors, try running the build script manually:
 
