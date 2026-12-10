@@ -1,0 +1,14 @@
+{
+  "base_url": "https://github.com/thehaigo/mobile_setup/releases/download/mobile_setup-v0.2.0",
+  "format": 1,
+  "profiles": {
+    "android": {
+      "none": {"sha256": "8a811db48e8c6f89d8c42873bc37449fe40ed265c16a39dd5cc87f6f6b9aab69", "size": 3316},
+      "sqlite": {"sha256": "a2521cf49395bc54910acd5f3c1a5fbea85f18dc301ec94ed2a83fc3d593d0f7", "size": 4817}
+    },
+    "ios": {
+      "none": {"sha256": "ebcf1419df3d4f94d673675496d88276306fac4fd0650e9611e9b40fe8d7b53a", "size": 2738},
+      "sqlite": {"sha256": "fd4f1932c5fa1f5304871280270202a057d7906bcf5480e59f14ba517212e06e", "size": 4044}
+    }
+  }
+}

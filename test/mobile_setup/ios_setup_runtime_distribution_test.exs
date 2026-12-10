@@ -25,6 +25,7 @@ defmodule MobileSetup.IosSetupRuntimeDistributionTest do
     assert :ok = IosScaffold.validate(native)
     refute IosScaffold.xcode_project_generated?(native)
     refute File.exists?(Path.join(root, "_build/mobile_setup/setup-assets"))
+    refute File.exists?(Path.join(native, "liberlang.xcframework"))
   end
 
   test "new iOS scaffolds declare ZIPFoundation as a Swift package", %{root: root, native: native} do

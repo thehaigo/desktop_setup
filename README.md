@@ -48,6 +48,21 @@ def deps do
 end
 ```
 
+## Runtime distribution
+
+The Git repository contains the Swift/XcodeGen and Kotlin/Gradle source
+templates, not their compiled Erlang runtime or a prebuilt sample app.
+For new SQLite and no-database projects, `mix mobile.setup.ios` and
+`mix mobile.setup.android` fetch the verified runtime from the
+[GitHub runtime release](https://github.com/thehaigo/mobile_setup/releases/tag/mobile_setup-v0.2.0).
+The default catalog matches the native OTP 28.5.0.9 / Elixir 1.19.5 pins.
+Every downloaded artifact is verified by SHA-256 and size before it is staged.
+
+An explicit `--runtime-catalog PATH`, `MOBILE_RUNTIME_CATALOG`, or project-root
+`.mobile-runtime-catalog.json` takes precedence. Use `--runtime-source DIR` for
+local assets. Turso or a different native toolchain still requires its own
+verified runtime. `--scaffold-only` creates templates without runtime downloads.
+
 ## Usage
 
 ### Create a new elixir-mobile app

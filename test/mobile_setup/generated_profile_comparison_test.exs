@@ -1,10 +1,7 @@
 defmodule MobileSetup.GeneratedProfileComparisonTest do
   use ExUnit.Case, async: false
 
-  alias MobileSetup.AndroidRuntimeHandoff
   alias MobileSetup.New
-
-  @abis ["arm64-v8a", "armeabi-v7a", "x86_64"]
 
   @moduledoc """
   Host-only regression for the app-profile handoff and Android template selection.
@@ -14,7 +11,7 @@ defmodule MobileSetup.GeneratedProfileComparisonTest do
   phx.new, fetching dependencies, building an app, or contacting a device.
   """
 
-  test "no-DB and SQLite scaffolds preserve slug-normalized web assets and select only required NIF ZIPs" do
+  test "no-DB and SQLite scaffolds preserve slug-normalized web assets without downloading runtime files" do
     root = MobileSetup.Test.TempDir.create!("generated-profile-comparison")
     on_exit(fn -> File.rm_rf!(root) end)
 
@@ -43,21 +40,12 @@ defmodule MobileSetup.GeneratedProfileComparisonTest do
     refute no_db_assets["js/app.js"] == sqlite_assets["js/app.js"]
     refute no_db_assets["css/app.css"] == sqlite_assets["css/app.css"]
 
-    no_db_native_assets = android_assets(no_db)
-    sqlite_native_assets = android_assets(sqlite)
-    expected_nifs = MapSet.new(Enum.map(@abis, &"#{&1}-nif-exqlite.zip"))
-
-    assert MapSet.difference(
-             MapSet.new(Map.keys(sqlite_native_assets)),
-             MapSet.new(Map.keys(no_db_native_assets))
-           ) ==
-             expected_nifs
-
-    assert Map.drop(sqlite_native_assets, MapSet.to_list(expected_nifs)) == no_db_native_assets
-
-    for abi <- @abis do
-      path = Path.join([sqlite, "native/android/app/src/main/assets", "#{abi}-nif-exqlite.zip"])
-      assert :ok = AndroidRuntimeHandoff.verify_nif_archive(path, abi)
+    for app <- [no_db, sqlite] do
+      assert %{"desktop_runtime.conf" => config} = android_assets(app)
+      assert Map.keys(android_assets(app)) == ["desktop_runtime.conf"]
+      assert config =~ "format=1"
+      refute File.exists?(Path.join(app, "native/android/erlang-libs"))
+      refute File.exists?(Path.join(app, "_build/mobile_setup/setup-assets"))
     end
   end
 

@@ -26,3 +26,7 @@ erl_crash.dump
 /tmp/
 
 .elixir_ls
+# Runtime blobs are fetched from the verified Release catalog, not tracked.
+/priv/xcodegen/liberlang*.xcframework/
+/priv/android_sample/erlang-libs/
+/priv/android_sample/app/src/main/assets/*.zip

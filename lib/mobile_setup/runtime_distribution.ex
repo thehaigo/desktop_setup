@@ -12,6 +12,12 @@ defmodule MobileSetup.RuntimeDistribution do
 
   @catalog ".mobile-runtime-catalog.json"
   @profile ".desktop-runtime-profile"
+  @default_catalog_path Path.expand(
+                          "../../priv/runtime-catalogs/otp-28.5.0.9-elixir-1.19.5.json",
+                          __DIR__
+                        )
+  @external_resource @default_catalog_path
+  @default_catalog File.read!(@default_catalog_path)
   @max_catalog 65_536
   @max_manifest 2 * 1024 * 1024
   @max_asset 256 * 1024 * 1024
@@ -25,10 +31,10 @@ defmodule MobileSetup.RuntimeDistribution do
   end
 
   def prepare(os, project_root, native_root, opts) when os in [:ios, :android] do
-    with path when is_binary(path) <- catalog_path(project_root, opts),
-         {:ok, %{"base_url" => url, "profiles" => profiles}} <-
-           read_catalog(Path.expand(path, project_root)),
+    with {:ok, catalog} <- configured_catalog(project_root, opts),
          {:ok, profile, marker} <- app_profile(os, project_root),
+         {:ok, %{"base_url" => url, "profiles" => profiles}} <-
+           selected_catalog(catalog, native_root, profile),
          {:ok, pin} <- catalog_pin(profiles, os, profile),
          source <- opts[:runtime_source] && Path.expand(opts[:runtime_source], project_root),
          {:ok, manifest_cache} <- SetupAssets.fetch_pinned(project_root, url, pin, source),
@@ -66,10 +72,33 @@ defmodule MobileSetup.RuntimeDistribution do
       if(File.lstat(default) != {:error, :enoent}, do: default)
   end
 
+  defp configured_catalog(project_root, opts) do
+    case catalog_path(project_root, opts) do
+      nil -> {:ok, :bundled}
+      path -> read_catalog(Path.expand(path, project_root))
+    end
+  end
+
+  defp selected_catalog(:bundled, native_root, profile) do
+    if profile in ["none", "sqlite"] and
+         native_tool_versions(native_root) == {:ok, "28.5.0.9", "1.19.5"} do
+      parse_catalog(@default_catalog)
+    end
+  end
+
+  defp selected_catalog(catalog, _native_root, _profile), do: {:ok, catalog}
+
   defp read_catalog(path) do
     with {:ok, %{type: :regular, size: size}} when size <= @max_catalog <- File.lstat(path),
-         {:ok, bytes} when byte_size(bytes) <= @max_catalog <- File.read(path),
-         {:ok, %{"format" => 1, "base_url" => url, "profiles" => profiles} = catalog} <-
+         {:ok, bytes} when byte_size(bytes) <= @max_catalog <- File.read(path) do
+      parse_catalog(bytes)
+    else
+      _ -> {:error, :invalid_runtime_catalog}
+    end
+  end
+
+  defp parse_catalog(bytes) do
+    with {:ok, %{"format" => 1, "base_url" => url, "profiles" => profiles} = catalog} <-
            decode_catalog(bytes),
          true <- map_size(catalog) == 3 and SetupAssets.valid_https_url?(url),
          true <- valid_catalog_profiles?(profiles) do
@@ -187,14 +216,22 @@ defmodule MobileSetup.RuntimeDistribution do
   defp supported_crypto?(_), do: false
 
   defp verify_toolchain(fields, native_root) do
-    with {:ok, contents} <- File.read(Path.join(native_root, ".tool-versions")),
-         [_, otp] <- Regex.run(~r/^erlang ([0-9.]+)$/m, contents),
-         [_, elixir] <- Regex.run(~r/^elixir ([0-9.]+)-otp-[0-9]+$/m, contents),
+    with {:ok, otp, elixir} <- native_tool_versions(native_root),
          true <- fields["context.otp.requested_tag"] == "OTP-" <> otp,
          true <- fields["context.elixir_version"] == elixir do
       :ok
     else
       _ -> {:error, :runtime_does_not_match_native_tool_versions}
+    end
+  end
+
+  defp native_tool_versions(native_root) do
+    with {:ok, contents} <- File.read(Path.join(native_root, ".tool-versions")),
+         [_, otp] <- Regex.run(~r/^erlang ([0-9.]+)$/m, contents),
+         [_, elixir] <- Regex.run(~r/^elixir ([0-9.]+)-otp-[0-9]+$/m, contents) do
+      {:ok, otp, elixir}
+    else
+      _ -> :error
     end
   end
 

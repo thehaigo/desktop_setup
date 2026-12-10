@@ -94,6 +94,30 @@ defmodule MobileSetup.RuntimeDistributionTest do
     refute File.exists?(out)
   end
 
+  @tag :tmp_dir
+  test "the bundled Release catalog is selected for matching toolchains only", %{tmp_dir: root} do
+    source = Path.join(root, "local-assets")
+    File.mkdir!(source)
+
+    for {os, profile} <- [{:ios, "none"}, {:android, "sqlite"}] do
+      project = host(root, profile)
+      native = Path.join([project, "native", Atom.to_string(os)])
+      File.mkdir_p!(native)
+      File.write!(Path.join(native, ".tool-versions"), "erlang 28.5.0.9\nelixir 1.19.5-otp-28\n")
+
+      # An empty offline source proves that setup chose the bundled Release pins,
+      # without making a network request during the test.
+      assert {:error, :asset_size_or_checksum_mismatch} =
+               RuntimeDistribution.prepare(os, project, native, runtime_source: source)
+
+      File.write!(Path.join(native, ".tool-versions"), "erlang 29.0\nelixir 1.20.0-otp-29\n")
+      assert :not_configured = RuntimeDistribution.prepare(os, project, native, [])
+    end
+
+    project = host(root, "turso")
+    assert :not_configured = RuntimeDistribution.prepare(:ios, project, ios(project), [])
+  end
+
   test "old Android statically linked Exqlite is not accepted by the catalog" do
     manifest = %{
       "fields" => %{

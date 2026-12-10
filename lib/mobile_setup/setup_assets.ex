@@ -81,7 +81,7 @@ defmodule MobileSetup.SetupAssets do
           &download/3
         end
 
-      with :ok <- fetch_cached(asset, path, fetch), do: {:ok, path}
+      with :ok <- fetch_pinned_file(asset, path, fetch, source), do: {:ok, path}
     else
       false -> {:error, :invalid_asset_pin_or_url}
       error -> error
@@ -89,6 +89,19 @@ defmodule MobileSetup.SetupAssets do
   end
 
   def fetch_pinned(_, _, _, _), do: {:error, :invalid_asset_pin_or_url}
+
+  defp fetch_pinned_file(asset, path, fetch, source) do
+    case fetch_cached(asset, path, fetch) do
+      {:error, reason}
+      when is_nil(source) and reason in [:download_failed, :asset_size_or_checksum_mismatch] ->
+        # A truncated HTTPS transfer must never leave a cached file. Retry once,
+        # applying the exact same size and checksum checks to the new download.
+        fetch_cached(asset, path, fetch)
+
+      result ->
+        result
+    end
+  end
 
   @doc false
   def with_input_directory(project_root, callback) do
@@ -212,7 +225,7 @@ defmodule MobileSetup.SetupAssets do
   end
 
   defp download(url, temporary, size) do
-    with curl when is_binary(curl) <- System.find_executable("curl"),
+    with curl when is_binary(curl) <- find_curl(),
          :ok <- check_curl_version(curl, Path.dirname(temporary)) do
       options = [
         "--disable",
@@ -238,18 +251,30 @@ defmodule MobileSetup.SetupAssets do
         url
       ]
 
-      case CommandRunner.run_capture_bounded(
+      case CommandRunner.run_quiet(
              %{executable: curl, args: options, cwd: Path.dirname(temporary)},
-             125,
-             1,
-             1024
+             125
            ) do
-        {:ok, 0, _output, _summary} -> :ok
+        {:ok, 0, _output} -> :ok
         _ -> {:error, :download_failed}
       end
     else
       nil -> {:error, :curl_not_found}
       error -> error
+    end
+  end
+
+  defp find_curl do
+    case {System.find_executable("curl"), :os.type()} do
+      {"/usr/bin/curl", {:unix, :darwin}} ->
+        Enum.find(
+          ["/opt/homebrew/opt/curl/bin/curl", "/usr/local/opt/curl/bin/curl"],
+          "/usr/bin/curl",
+          &File.regular?/1
+        )
+
+      {curl, _} ->
+        curl
     end
   end
 

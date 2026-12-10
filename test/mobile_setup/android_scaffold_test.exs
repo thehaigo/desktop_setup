@@ -30,7 +30,7 @@ defmodule MobileSetup.AndroidScaffoldTest do
 
     assert :ok =
              File.cd!(root, fn ->
-               Mix.Tasks.Mobile.Setup.Android.run([])
+               Mix.Tasks.Mobile.Setup.Android.run(["--scaffold-only"])
              end)
 
     android_root = Path.join(root, "native/android")
@@ -39,6 +39,9 @@ defmodule MobileSetup.AndroidScaffoldTest do
     extractor = File.read!(Path.join(android_root, "#{package_path}/SafeZipExtractor.kt"))
     native_lib = File.read!(Path.join(android_root, "app/src/main/cpp/native-lib.cpp"))
 
+    refute File.exists?(Path.join(android_root, "erlang-libs"))
+    refute File.exists?(Path.join(android_root, "app/src/main/assets/app.zip"))
+    refute File.exists?(Path.join(root, "_build/mobile_setup/setup-assets"))
     assert bridge =~ "package com.example.sampleapp"
     assert native_lib =~ "Java_com_example_sampleapp_Bridge_startErlang"
     refute native_lib =~ "Java_TEMPLATE_PACKAGE_Bridge_startErlang"
