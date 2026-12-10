@@ -27,6 +27,37 @@ defmodule MobileSetup.IosSetupRuntimeDistributionTest do
     refute File.exists?(Path.join(root, "_build/mobile_setup/setup-assets"))
   end
 
+  test "new iOS scaffolds declare ZIPFoundation as a Swift package", %{root: root, native: native} do
+    assert :ok = run(root, ["--scaffold-only"])
+
+    spec = File.read!(Path.join(native, "project.yml"))
+
+    assert spec =~ "packages:"
+    assert spec =~ "url: https://github.com/weichsel/ZIPFoundation.git"
+    assert spec =~ ~r/exactVersion: [0-9]+\.[0-9]+\.[0-9]+/
+    assert spec =~ "- package: ZIPFoundation"
+    refute spec =~ "Carthage/Build"
+    refute File.exists?(Path.join(native, "Cartfile"))
+    assert :ok = IosScaffold.validate(native)
+  end
+
+  test "a legacy iOS scaffold is not silently regenerated or rewritten",
+       %{root: root, native: native} do
+    assert :ok = run(root, ["--scaffold-only"])
+    project = Path.join(native, "project.yml")
+    original = "dependencies:\n  - framework: Carthage/Build/ZIPFoundation.xcframework\n"
+    File.write!(project, original)
+    IosScaffold.write_marker!(native)
+
+    assert_raise Mix.Error, ~r/This iOS scaffold was generated with Carthage/, fn ->
+      run(root, ["--runtime-catalog", "nonexistent.json"])
+    end
+
+    assert File.read!(project) == original
+    assert :ok = IosScaffold.validate(native)
+    refute IosScaffold.xcode_project_generated?(native)
+  end
+
   test "full setup with a bad catalog leaves a retryable owned scaffold instead of using legacy runtime",
        %{root: root, native: native} do
     File.write!(Path.join(root, "bad-catalog.json"), "not JSON")

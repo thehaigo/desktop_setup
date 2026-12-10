@@ -303,8 +303,7 @@ defmodule Mix.Tasks.Mobile.Doctor do
 
     [
       check_xcode(),
-      check_xcodegen(),
-      check_carthage()
+      check_xcodegen()
     ]
   end
 
@@ -343,19 +342,6 @@ defmodule Mix.Tasks.Mobile.Doctor do
       _path ->
         version = cmd_output("xcodegen", ["--version"]) |> String.trim()
         print_ok("XcodeGen", version)
-        :ok
-    end
-  end
-
-  defp check_carthage do
-    case System.find_executable("carthage") do
-      nil ->
-        print_fail("Carthage", "not installed", "brew install carthage")
-        :fail
-
-      _path ->
-        version = cmd_output("carthage", ["version"]) |> String.trim()
-        print_ok("Carthage", version)
         :ok
     end
   end

@@ -77,7 +77,7 @@ mix mobile.setup.android --assets-manifest desktop-assets.json
 Each command selects only entries for its platform; a requested platform with
 no entries is an error. This is a legacy alternative to the runtime catalog, not an upgrade path for
 a catalog-managed native project. iOS `--scaffold-only` only uses verified
-cached legacy assets and does not install tools or fetch Carthage dependencies. An existing
+cached legacy assets and does not install tools or resolve Swift packages. An existing
 project can use the same options to fill missing assets without regenerating
 the native scaffold; an existing mobile_setup-owned iOS scaffold may still
 resume Xcode generation when `--scaffold-only` is not given.

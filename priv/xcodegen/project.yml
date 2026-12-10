@@ -4,6 +4,10 @@ include:
     relativePaths: false
   - path: ${DESKTOP_WATCHOS_INCLUDE_PATH}
     relativePaths: false
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.21
 targets:
   ${DESKTOP_APP_NAME}:
     type: application
@@ -32,8 +36,7 @@ targets:
             - "$(inherited)"
             - ELIXIRDESKTOP_DEV_STATUS_ENABLED=1
     dependencies:
-      - framework: "Carthage/Build/ZIPFoundation.xcframework"
-        embed: true
+      - package: ZIPFoundation
       - framework: liberlang.xcframework
         embed: false
     preBuildScripts:

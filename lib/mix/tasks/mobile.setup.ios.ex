@@ -73,7 +73,7 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
 
       if scaffold_only do
         IO.puts(
-          "iOS scaffold created without installing tools or downloading runtimes or Carthage dependencies."
+          "iOS scaffold created without installing tools or downloading runtimes or resolving Swift packages."
         )
       end
     end
@@ -122,6 +122,8 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
     case IosScaffold.validate(native_project_path, allow_missing: project_generated?) do
       :ok ->
         unless project_generated? do
+          validate_dependency_layout!(native_project_path)
+
           prepare_runtime!(
             host_project_config.current_path,
             native_project_path,
@@ -245,14 +247,6 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
           ignore: System.find_executable("xcodegen") != nil,
           on_yes: &install_xcodegen/0,
           on_no: &skip_swiftui_install/0
-        },
-        install_carthage: %{
-          type: :confirm,
-          label:
-            "Carthage is required to setup an Xcode project for your app. Would you like to install it?",
-          ignore: System.find_executable("carthage") != nil,
-          on_yes: &install_carthage/0,
-          on_no: &skip_carthage_install/0
         }
       ]
     }
@@ -281,22 +275,6 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
           "https://github.com/yonaskolb/XcodeGen.git",
           "_build/tmp/xcodegen"
         ])
-
-        true
-    end
-  end
-
-  defp install_carthage do
-    cond do
-      # Install with Homebrew
-      System.find_executable("brew") ->
-        status_message("running", "brew install carthage")
-        System.cmd("brew", ["install", "carthage"])
-        true
-
-      # Clone from GitHub (fallback)
-      true ->
-        skip_carthage_install()
 
         true
     end
@@ -419,29 +397,23 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
     if File.exists?("_build/tmp/xcodegen") do
       xcodegen_spec_path = Path.join(native_project_path, "project.yml")
 
-      bootstrap_carthage_dependencies!(native_project_path)
-
       run_command!("swift", ["run", "xcodegen", "generate", "-s", xcodegen_spec_path],
         cd: "_build/tmp/xcodegen",
         env: xcodegen_env
       )
     else
-      bootstrap_carthage_dependencies!(native_project_path)
-
       run_command!("xcodegen", ["generate"], cd: native_project_path, env: xcodegen_env)
     end
   end
 
-  defp bootstrap_carthage_dependencies!(native_project_path) do
-    carthage_options = ["--platform", "iOS", "--use-xcframeworks"]
+  defp validate_dependency_layout!(native_project_path) do
+    project_spec = native_project_path |> Path.join("project.yml") |> File.read!()
 
-    run_command!("carthage", ["bootstrap", "--no-build" | carthage_options],
-      cd: native_project_path
-    )
-
-    MobileSetup.IosCarthage.patch_zipfoundation_checkout!(native_project_path)
-
-    run_command!("carthage", ["build" | carthage_options], cd: native_project_path)
+    if String.contains?(project_spec, "Carthage/Build/ZIPFoundation.xcframework") do
+      Mix.raise(
+        "This iOS scaffold was generated with Carthage. Use its original mobile_setup version or migrate the XcodeGen spec to Swift Package Manager. Existing files were left in place."
+      )
+    end
   end
 
   defp run_command!(command, args, options) do
@@ -464,9 +436,5 @@ defmodule Mix.Tasks.Mobile.Setup.Ios do
   defp skip_swiftui_install do
     {:error,
      "Skipping Xcode project generation due to missing Xcodegen installation. Please create one manually at native/ios."}
-  end
-
-  defp skip_carthage_install do
-    {:error, "Skipping install Carthage. Please install Carthage yourself"}
   end
 end

@@ -114,7 +114,7 @@ defmodule Mix.Tasks.Mobile.New do
 
     if plan.os in [:ios, :both] do
       Mix.shell().info(
-        "iOS Xcode project generation is deferred; after mix deps.get and installing XcodeGen and Carthage, run mix mobile.setup.ios."
+        "iOS Xcode project generation is deferred; after mix deps.get and installing XcodeGen, run mix mobile.setup.ios. Xcode resolves Swift packages when opening or building the project."
       )
     end
   end

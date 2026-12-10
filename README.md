@@ -26,7 +26,7 @@ rebuilding; do not pair the new archive with a release built for the old ERTS.
 ### iOS
 
 ```bash
-brew install carthage xcodegen
+brew install xcodegen
 ```
 
 - Xcode 16+ (iOS 17.4+ deployment target)
@@ -161,7 +161,7 @@ The stage is immutable and selected through a local receipt. `--abis` must match
 
 The standalone `mobile_new` archive pins the generated app to the same `mobile_setup` Git tag it used for generation. Running `mix mobile.new` directly from the `mobile_setup` checkout instead writes a dependency on GitHub main. Before the repository and tag are available, pass `--mobile-setup-path PATH` to use a local checkout. The path is resolved from the working directory, must point to an `app: :mobile_setup` project, and is recorded relative to the generated app when the paths share a filesystem root.
 
-For iOS, `mobile.new` leaves a marked XcodeGen scaffold. After `mix deps.get` and installing XcodeGen and Carthage, run `mix mobile.setup.ios` to generate the Xcode project and fetch its Carthage dependencies. Existing or modified iOS project specs without a valid scaffold marker are left untouched.
+For iOS, `mobile.new` leaves a marked XcodeGen scaffold. After `mix deps.get` and installing XcodeGen, run `mix mobile.setup.ios` to generate the Xcode project. Xcode resolves the pinned ZIPFoundation Swift package when you open or build the project. Existing iOS projects and legacy Carthage scaffolds are not migrated automatically.
 
 ### 1. Install elixir-mobile into your Phoenix app
 
@@ -528,7 +528,7 @@ Both iOS and Android use the same Bridge protocol: a TCP socket carrying length-
 | File upload | Native WKWebView support (iOS 12+) | onShowFileChooser + ActivityResultLauncher |
 | Background handling | scenePhase → suspend/reinit | onStop/onStart → suspend/reconnect |
 | Erlang VM | liberlang.xcframework (static) | liberlang.so (shared, per ABI) |
-| Build tool | XcodeGen + Carthage | Gradle + CMake |
+| Build tool | XcodeGen + Swift Package Manager | Gradle + CMake |
 
 ## PostgreSQL on Mobile (Development)
 
@@ -554,15 +554,14 @@ end
 
 ## Troubleshooting
 
-### ZIPFoundation not found (iOS)
+### ZIPFoundation cannot be resolved (iOS)
 
-```
-There is no XCFramework found at 'ios/Carthage/Build/ZIPFoundation.xcframework'.
-```
+The Xcode project uses a pinned Swift package. Verify GitHub access and resolve
+the packages in Xcode, or run the following from the Phoenix project root,
+replacing `MyApp.xcodeproj` with the generated project name:
 
 ```bash
-cd native/ios
-carthage update --platform iOS --use-xcframeworks
+xcodebuild -resolvePackageDependencies -project native/ios/MyApp.xcodeproj
 ```
 
 ### Build script sandboxing error (iOS)
